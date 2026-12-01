@@ -1,7 +1,7 @@
 {
   "name": "graphify",
-  "version": "0.9.118",
-  "description": "Grafo de conocimiento de cualquier carpeta con /graphify (upstream: Graphify-Labs/graphify v0.9.118). Requiere: pip install graphifyy",
+  "version": "0.9.124",
+  "description": "Grafo de conocimiento de cualquier carpeta con /graphify (upstream: Graphify-Labs/graphify v0.9.124). Requiere: pip install graphifyy",
   "homepage": "https://github.com/Graphify-Labs/graphify",
   "license": "MIT"
 }
