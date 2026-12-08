@@ -96,11 +96,11 @@ function buildInput(totalBytes) {
 }
 
 // Strips the hook's own trailing handle line (D-CR3-HANDLE-1, REPLACE_HANDLE_LINE: the host's tool-name prefix,
-// then "ctx_search({queries:[...], source:\"...\"}) searches the whole output (N B)."), which is not part of the
-// chunked content and must not be checked against the input's lines. No pattern match: three fixed parts.
+// then "Cut, N B: ctx_search({queries:[...], source:\"...\"}); queries:[\"\"] in order" (D-1439-ORDERED-HANDLE-1, D-1454-CUT-CUE-1)),
+// which is not part of the chunked content and must not be checked against the input's lines. No pattern match: three fixed parts.
 function isHandleLine(line) {
   const at = line.indexOf("ctx_search({queries:[");
-  return at >= 0 && line.indexOf(", source:", at) > at && line.includes(") searches the whole output (") && line.endsWith(" B).");
+  return at >= 0 && line.indexOf(", source:", at) > at && line.startsWith("Cut, ") && line.endsWith('; queries:[""] in order');
 }
 function stripMoreLine(output) {
   const lines = output.split("\n");
