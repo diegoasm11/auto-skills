@@ -28,9 +28,10 @@ import type { UnsupportedHost } from "../contracts/constants.ts";
 import type { AgentId } from "../contracts/agents.ts";
 import { UNSUPPORTED_HOST_LINE } from "../ops/unsupported-host.ts";
 import { environmentLine, runtimeInfo, writeIssueReport } from "../ops/doctor-issue.ts";
-import { claudeDirOf, hostUpdateCommand, codexDirOf, codexRunDirOf, homeDirOf, copilotDirOf, geminiDirOf, kiroDirOf, opencodeDirOf, piAgentDirOf, requireHomeDir, resolveConfigDir } from "../project/config-dir.ts";
+import { claudeDirOf, hostUpdateCommand, codexDirOf, codexRunDirOf, homeDirOf, copilotDirOf, geminiDirOf, kiroDirOf, opencodeCacheDirOf, opencodeDirOf, piAgentDirOf, requireHomeDir, resolveConfigDir } from "../project/config-dir.ts";
 import { indexText } from "../index/text.ts";
 import { buildChildEnv } from "../sandbox/env.ts";
+import { skippedRuleFiles } from "../policy/user-deny.ts";
 import { closeDb, openDb } from "../store/db.ts";
 
 export type { CtxDoctorInput } from "../contracts/types.ts";
@@ -70,8 +71,8 @@ async function codexDb(project: ProjectContext, adapter: AdapterRow): Promise<Db
 }
 
 /** D-1340-AGY-D1-1: the D1 update hint. On a host we do not support, the supported agent's own update command would be false advice (#1340), so D1 shows the unsupported-host line instead. */
-export function d1UpdateCommand(agent: AgentId, env: NodeJS.ProcessEnv, other: UnsupportedHost | undefined): string {
-  return other === undefined ? hostUpdateCommand(agent, env) : UNSUPPORTED_HOST_LINE(other.name);
+export function d1UpdateCommand(agent: AgentId, env: NodeJS.ProcessEnv, other: UnsupportedHost | undefined, hostMajor?: number): string {
+  return other === undefined ? hostUpdateCommand(agent, env, process.platform, hostMajor) : UNSUPPORTED_HOST_LINE(other.name);
 }
 
 function unsupportedRow(id: "D3" | "D5", h: UnsupportedHost): DoctorRow {
@@ -127,12 +128,12 @@ export async function runDoctorChecks(ctx: ToolContext, adapter: AdapterRow, hos
   let integrityFailed = false;
   let orphan: DbCheck["orphan"] = [];
   const checks: Record<DoctorCheckId, () => DoctorRow | Promise<DoctorRow>> = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: project.worktree, signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: () => other !== undefined ? unsupportedRow("D3", other) : checkHostConfig(adapter, env, project.worktree), // D-UNSUPPORTED-HOSTS-1
-    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { project: project.worktree, piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
+    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { project: project.worktree, piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)), opencodeCacheDir: opencodeCacheDirOf(env, requireHomeDir(env)) }),
     D5: () => other !== undefined ? unsupportedRow("D5", other) : hookRow(ctx, project, adapter, host),
-    D5b: () => checkDoubleFire(adapter.id, project.worktree),
+    D5b: () => checkDoubleFire(adapter.id, project.worktree, host),
     D6: () => checkMcp(ctx, adapter),
     D7: () => checkProject({ project, adapter, piCwd: host.piCwd }),
     D8: async () => {
@@ -142,7 +143,7 @@ export async function runDoctorChecks(ctx: ToolContext, adapter: AdapterRow, hos
       return r.row;
     },
     D9: () => checkIndex(project),
-    D10: () => checkMode(adapter, ctx.hostPermission), // D-1331-OC-PERM-1
+    D10: () => checkMode(adapter, ctx.hostPermission, skippedRuleFiles(project.worktree, adapter.id, env)), // D-1331-OC-PERM-1, D-1470-SETTINGS-SKIP-1
     D11: () => checkRuntimes(env, checkShell(env)),
   };
   const rows: DoctorRow[] = [];
@@ -170,10 +171,10 @@ async function noProjectRows(ctx: ToolContext, adapter: AdapterRow, host: Doctor
   const other = adapter.installMode === "in-process" ? undefined : unsupportedHostOf({ clientName: ctx.clientInfo?.name, bundleDir: host.bundleDir, env });
   const wait = (id: DoctorCheckId) => () => needsProjectRow(id);
   const checks: Record<DoctorCheckId, () => DoctorRow | Promise<DoctorRow>> = {
-    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other) }),
+    D1: () => checkVersion({ bundleSha: BUNDLE_SHA, version: bundleVersion(host.bundleDir), registryUrl: D1_REGISTRY_URL, timeoutMs: DOCTOR_GIT_TIMEOUT_MS, env: buildChildEnv(env), cwd: process.cwd(), signal: ctx.signal, updateCommand: d1UpdateCommand(adapter.id, env, other, ctx.hostMajor) }),
     D2: () => checkNode({ nodeVersion: process.version, bunVersion: process.versions.bun, pathNode: { cwd: process.cwd(), env: buildChildEnv(env), signal: ctx.signal, timeoutMs: DOCTOR_GIT_TIMEOUT_MS } }),
     D3: other !== undefined ? () => unsupportedRow("D3", other) : wait("D3"),
-    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)) }),
+    D4: () => checkV1Leftovers(adapter.id, requireHomeDir(env), { piAgentDir: piAgentDirOf(env, requireHomeDir(env)), claudeDir: claudeDirOf(env, requireHomeDir(env)), codexDir: codexDirOf(env, requireHomeDir(env)), geminiDir: geminiDirOf(env, requireHomeDir(env)), copilotDir: copilotDirOf(env, requireHomeDir(env)), kiroDir: kiroDirOf(env, requireHomeDir(env)), opencodeDir: opencodeDirOf(env, requireHomeDir(env)), opencodeCacheDir: opencodeCacheDirOf(env, requireHomeDir(env)) }),
     D5: other !== undefined ? () => unsupportedRow("D5", other) : wait("D5"),
     D5b: wait("D5b"),
     D6: () => checkMcp(ctx, adapter),
@@ -238,7 +239,7 @@ export async function doctorReply(ctx: ToolContext, host: DoctorHost): Promise<T
   // D-1410-DOCTOR-NO-PROJECT-1: with no project there is no store, so the whole report is the reply.
   const p = known;
   if ("missing" in p) return { text: whole, isError: false, sandboxBytes: bytes };
-  const db = await openDb(p.project);
+  const db = await openDb(p.project, { inCall: true }); // D-1457-AFTER-REPLY-1
   try {
     indexText(db, p.project, ctx.sessionId, REPORT_SOURCE_LABEL, whole, "text");
   } finally {

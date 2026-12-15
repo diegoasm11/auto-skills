@@ -3,26 +3,28 @@
 // Owner decisions D3 (hook overhead budget) and D4 (v1 forms replaced by the absolute form).
 import { geminiSettingsGate } from "./gemini-gate.ts";
 import { zcodeConfigGate } from "./zcode-gate.ts";
-import { piSettingsGate } from "./pi-gate.ts";
+import { piInstalledIn, piSettingsGate, piUserSettings } from "./pi-gate.ts";
 import { vscodeSettingsGate } from "./vscode-gate.ts";
-import { qwenHooksOff } from "./qwen-gate.ts";
+import { qwenHooksOff, qwenLinkGone, qwenUserDir } from "./qwen-gate.ts";
 import { CODEX_TRUST_PATH, CODEX_UNTRUSTED_FIX, codexTrustEntries, listPluginHooks, pluginTrustEntries, untrustedPluginHooksDetail } from "./codex-trust.ts";
 import type { PluginHook } from "./codex-trust.ts";
 import { listCopilotHooks } from "./copilot-hooks.ts";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
-import { claudeDirOf, codexDirOf, codexPluginHomeOf, copilotDirOf, dataRootOf, geminiDirOf, kiroDirOf, opencodeDirOf } from "../core/project/config-dir.ts";
-import { AGENT_HOME_DIR, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, SETUP_MANIFEST_FILE, NATIVE_INSTALL, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PROJECTS_DIR_NAME, SERVER_KEY, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS } from "../core/contracts/constants.ts";
+import { claudeDirOf, codexDirOf, codexPluginHomeOf, copilotDirOf, dataRootOf, geminiDirOf, kiroDirOf, opencodeCacheDirOf, opencodeDirOf, piAgentDirOf } from "../core/project/config-dir.ts";
+import { AGENT_HOME_DIR, HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE, D2_NODE_DETAIL, D2_NODE_FIX, D2_SQLITE_DETAIL, D2_SQLITE_FIX, DB_FILE_NAME, MCP_ENV_FIELD, MCP_ENV_VARS_FIELD, MCP_TOOLS_FIELD, SETUP_MANIFEST_FILE, NATIVE_INSTALL, OPENCODE_CONFIG_FILES, OPENCODE_PLUGIN_KEY, OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_PATH, PI_NPM_UPDATE_ARGS, PROJECTS_DIR_NAME, SERVER_KEY, HOST_SEP_TOKEN, TOOL_ORDER, UPGRADE_KEEP_ASIDE_REASONS, UPGRADE_REPORT_ONLY_REASONS, V1_REASON } from "../core/contracts/constants.ts";
 import { CtxError, formatError } from "../core/contracts/errors.ts";
 import { nodeTooOld } from "../core/hooks/fallback.ts";
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
 import type { AgentId, HostConfigFormat, V1Finding } from "../core/contracts/types.ts";
-import { detectV1 } from "../core/ops/detect-v1.ts";
+import { detectV1, opencodeBareLoadsV1 } from "../core/ops/detect-v1.ts";
+import { liveClaudeInstall } from "../core/ops/plugin-root.ts";
 import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
-import { isNativeOpencodeEntry, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
+import { isNativeOpencodeEntry, opencodeMcpOwn, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
 import { editHostConfigText, hostConfigValueAt, parseHostConfig } from "../core/ops/host-config.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
@@ -31,7 +33,7 @@ import { AGENT_FLAG, BACKUP_DIR, COMMAND_SKILLS, HOOK_BUNDLE, SERVER_BUNDLE, LOC
 import type { CheckRow, HookFile, HookInstall, NativePlugin, SetupContext } from "./registry.ts";
 import { envValue, pathEntries, spawnForm, spawnShim, whichBin, winCmdLine } from "./spawn-bin.ts";
 export { spawnForm, spawnShim, whichBin, winCmdLine };
-import { SAMPLE_FILE, hookSample, sampleText, sampleVerdict } from "./hook-sample.ts";
+import { SAMPLE_FILE, hookExitLine, hookSample, sampleText, sampleVerdict } from "./hook-sample.ts";
 
 export const OVERHEAD_P95_MS = 15; // D3: hook wall minus bare node wall, p95, same host and run
 /** CI-only knob: shared runners add jitter the D3 budget was not measured on. Unset means the 15 ms budget. */
@@ -70,7 +72,11 @@ export interface SetupOptions extends SetupContext {
   onAgent?: (id: AgentId, phase: "start" | "done", res?: AgentResult) => void;
 }
 
-interface Entry { agent: AgentId; file?: string; existed?: boolean; backup?: string; undo?: { bin: string; args: string[] }; ran?: { bin: string; args: string[] }; }
+/** D-OC2-REMOVE-1: one key setup set in a host config file, as the key editor reported it (path = the key path joined by "."). */
+interface KeyEdit { path: string; before?: unknown; after?: unknown; }
+/** `wrote`: sha256 of the bytes setup wrote. `format` and `keys`: set when the key editor made the edit, so --remove can
+ *  undo setup's own keys in a file someone changed after setup (D-OC2-REMOVE-1). */
+interface Entry { agent: AgentId; file?: string; existed?: boolean; backup?: string; wrote?: string; format?: HostConfigFormat; keys?: KeyEdit[]; undo?: { bin: string; args: string[] }; ran?: { bin: string; args: string[] }; }
 interface Manifest { runId: string; path: string; entries: Entry[]; }
 
 // ---------- small helpers ----------
@@ -85,12 +91,36 @@ const REAL_HOST: Readonly<Record<string, { pkg: string; extra: readonly (readonl
 });
 const BINARY_MAGICS = Object.freeze(["cffaedfe", "cefaedfe", "7f454c46", "4d5a"]);
 
-function isNativeBinary(file: string): boolean {
-  const head = Buffer.alloc(4);
+/** Up to max bytes from the start of file. */
+function fileHead(file: string, max: number): Buffer {
+  const head = Buffer.alloc(max);
   const fd = openSync(file, "r");
-  try { readSync(fd, head, 0, 4, 0); } finally { closeSync(fd); }
-  const hex = head.toString("hex");
+  try { return head.subarray(0, readSync(fd, head, 0, max, 0)); } finally { closeSync(fd); }
+}
+function hasNativeMagic(head: Buffer): boolean {
+  const hex = head.subarray(0, 4).toString("hex");
   return BINARY_MAGICS.some((m) => hex.startsWith(m));
+}
+
+/** #1486 D-1486-CLAUDE-LAUNCHER-1: a distro launcher (Omarchy /usr/bin/claude: shebang, `export` lines, then one
+ *  `exec /usr/lib/claude-code/claude "$@"`) only sets env and runs the native file with the same args, so it is the real
+ *  Claude Code. Any other line, a target that is not native, a relative target or changed args keeps it a shim. */
+const LAUNCHER_MAX_BYTES = 4096;
+const SHEBANG = "#!";
+const EXPORT_WORD = "export ";
+const EXEC_WORD = "exec";
+const ALL_ARGS = '"$@"';
+const SHELL_RUNS = ["$(", "`", ";", "&", "|", "<", ">"];
+/** head: the first LAUNCHER_MAX_BYTES + 1 bytes of the file (a longer file is no launcher). */
+function isNativeLauncher(head: Buffer): boolean {
+  if (head.length > LAUNCHER_MAX_BYTES) return false;
+  const lines = head.toString("utf8").split("\n").map((l) => l.trim());
+  if (!lines[0]?.startsWith(SHEBANG)) return false;
+  const body = lines.slice(1).filter((l) => l !== "" && !l.startsWith("#"));
+  const last = body.pop()?.split(" ").filter(Boolean) ?? [];
+  if (!body.every((l) => l.startsWith(EXPORT_WORD) && !SHELL_RUNS.some((s) => l.includes(s)))) return false;
+  if (last.length !== 3 || last[0] !== EXEC_WORD || last[2] !== ALL_ARGS || !path.posix.isAbsolute(last[1])) return false;
+  try { return statSync(last[1]).isFile() && hasNativeMagic(fileHead(realpathSync(last[1]), 4)); } catch { return false; }
 }
 
 /** Name of the nearest package.json at or above dir, or undefined when there is none. */
@@ -117,7 +147,8 @@ export function hostBin(bin: string, env: SetupContext["env"], platform: NodeJS.
     for (const f of [own, ...real.extra.map((p) => path.join(dir, ...p))]) {
       if (!f || !existsSync(f) || !statSync(f).isFile()) continue;
       const file = realpathSync(f);
-      if (isNativeBinary(file) || owningPackage(path.dirname(file)) === real.pkg) return { file: f, shims };
+      const head = fileHead(file, LAUNCHER_MAX_BYTES + 1); // one read for the magic and the launcher check
+      if (hasNativeMagic(head) || owningPackage(path.dirname(file)) === real.pkg || (platform !== "win32" && isNativeLauncher(head))) return { file: f, shims };
       shims.push(f);
     }
   }
@@ -157,11 +188,15 @@ function p95(xs: number[]): number {
 }
 
 // The agent id is not repeated here: the CLI lines already start with it (`FAIL <id>: <reason>. Fix: ...`).
-function parseFail(_row: CheckRow, file: string): string { return `${file} does not parse; left as is. Fix the file, then re-run setup`; }
+// #1468: the parser's own line, column and reason go in the line, so the user finds the spot without a TOML/JSON tool.
+function parseFail(_row: CheckRow, file: string, cause?: unknown): string {
+  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? cause.message : undefined;
+  return `${file} does not parse${detail === undefined ? "" : ` (${detail})`}; left as is. Fix the file, then re-run setup`;
+}
 
 // ---------- plan ----------
 
-interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; plain?: boolean; }
+interface FileEdit { file: string; before: string | undefined; after: string; changes: Change[]; plain?: boolean; format?: HostConfigFormat; }
 interface Plan { edits: FileEdit[]; cli: string[][]; refresh: string[][]; }
 
 type Json = Record<string, unknown>;
@@ -172,7 +207,7 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
   const before = readOr(hf.file);
   if (before === undefined) return undefined;
   let doc: unknown;
-  try { doc = JSON.parse(before); } catch { throw new Error(parseFail(row, hf.file)); }
+  try { doc = JSON.parse(before); } catch (e) { throw new Error(parseFail(row, hf.file, e)); }
   if (!isObj(doc) || !isObj(doc.hooks)) return undefined;
   const changes: Change[] = [];
   const want = hookCommandString(row);
@@ -207,11 +242,14 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
 // marker is `hook.mjs` (after a path separator or a quote) then `--agent <id>` and the end of the string. A node upgrade,
 // C:\\ vs c:\\, an 8.3 short name or an nvm-windows switch changes the paths before the marker; the marker stays.
 // String search only (rule: no regex as a mechanism). A leading `& ` (the PowerShell field) is before the marker.
+// #1468 (D-GEMINI-SEP-TOKEN-1): the npm-layout Gemini extension names `${extensionPath}${/}hook.mjs`; the host's
+// `${/}` separator token counts as a path separator too, as in doctor-config (HOOK_SCRIPT_SEPS).
 const MARK_LEFT = ["/", "\\", '"'];
 export function isOwnHookCommand(cmd: unknown, agent: string): boolean {
   if (typeof cmd !== "string") return false;
   const at = cmd.lastIndexOf(HOOK_BUNDLE);
-  if (at <= 0 || !MARK_LEFT.includes(cmd[at - 1])) return false;
+  if (at <= 0) return false;
+  if (!MARK_LEFT.includes(cmd[at - 1]) && !cmd.startsWith(HOST_SEP_TOKEN, at - HOST_SEP_TOKEN.length)) return false;
   let tail = cmd.slice(at + HOOK_BUNDLE.length);
   if (tail.startsWith('"')) tail = tail.slice(1);
   return tail.trim() === `${AGENT_FLAG} ${agent}`;
@@ -247,15 +285,15 @@ function planJsonKeys(row: CheckRow, edits: FileEdit[], file: string, format: Ho
   const text = prior ? prior.after : readOr(file);
   let doc: unknown = {};
   // D-WIN-JSONC-1: the host's own format (OpenCode reads opencode.json as JSONC), read by the one shared host-config parser.
-  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, file, text, format); } catch { throw new Error(parseFail(row, file)); } }
+  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, file, text, format); } catch (e) { throw new Error(parseFail(row, file, e)); } }
   if (!isObj(doc)) throw new Error(parseFail(row, file));
   let res;
   try { res = editHostConfigText(row.id, file, text ?? "", format, want(doc)); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
-  else edits.push({ file, before: text, after: res.text, changes });
+  else edits.push({ file, before: text, after: res.text, changes, format });
 }
 
 /** D-HA-CODEX-TRUST-1: one [hooks.state."<key>"] table per own handler in the planned hooks.json, chained on any
@@ -269,18 +307,19 @@ function planCodexTrust(row: CheckRow, edits: FileEdit[], hooksFile: string, fil
   const text = prior ? prior.after : readOr(file);
   let res;
   try { res = editHostConfigText(row.id, file, text ?? "", "toml", want); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
   if (prior) { prior.after = res.text; prior.changes.push(...changes); }
-  else edits.push({ file, before: text, after: res.text, changes });
+  else edits.push({ file, before: text, after: res.text, changes, format: "toml" });
 }
 
 /** D-HF-OPENCODE-GATE-1: OpenCode 1.19.5 loads every entry of the plugin list and skips a missing file without an
- *  error. The native install writes "context-mode@<tag>" (opencode plugin ...): with it our path entry would load the
- *  plugin twice (every hook fires twice), so the path entry is dropped; a stale path entry of ours (the file is gone,
- *  .../context-mode/opencode/plugin.js) never loads, so it is dropped too. Entries of the user are kept. */
-function isNativeSpec(e: unknown): boolean { return isNativeOpencodeEntry(e, OPENCODE_PLUGIN_KEY); }
+ *  error. The native install writes "context-mode@<tag>" or, on 1.19.6, the bare name (D-1494-OC119-BARE-NATIVE-1):
+ *  with it our path entry would load the plugin twice (every hook fires twice), so the path entry is dropped; a stale
+ *  path entry of ours (the file is gone, .../context-mode/opencode/plugin.js) never loads, so it is dropped too.
+ *  Entries of the user are kept. */
+function isNativeSpec(e: unknown, bareV1: boolean): boolean { return isNativeOpencodeEntry(e, OPENCODE_PLUGIN_KEY, bareV1); }
 function isStaleOwnPlugin(e: unknown, entry: string): boolean {
   if (typeof e !== "string" || e === entry || !path.isAbsolute(e)) return false;
   // D-OC2-ENTRY-1: the file form <pkg>/opencode/plugin.js of an earlier setup loads twice next to the dir entry and
@@ -292,18 +331,18 @@ function isStaleOwnPlugin(e: unknown, entry: string): boolean {
   if (n >= 3 && seg[n - 1] === "plugin.js" && seg[n - 2] === "opencode" && seg[n - 3] === "context-mode") return true;
   return n >= 2 && seg[n - 1] === "context-mode" && seg[n - 2] === "node_modules"; // a package dir entry of ours that is gone
 }
-function wantedPluginList(list: unknown[], entry: string, nativeElsewhere = false): unknown[] {
-  const native = nativeElsewhere || list.some(isNativeSpec);
+function wantedPluginList(list: unknown[], entry: string, nativeElsewhere: boolean, bareV1: boolean): unknown[] {
+  const native = nativeElsewhere || list.some((e) => isNativeSpec(e, bareV1));
   const kept = list.filter((e) => !(native && e === entry) && !isStaleOwnPlugin(e, entry));
   return native || kept.includes(entry) ? kept : [...kept, entry];
 }
 /** D-OC2-NATIVE-CMD-1: `opencode plugin add context-mode` on OpenCode 2 writes the spec to a "plugins" key (1.19 writes "plugin").
  *  D-R54-OC2-BARE-NATIVE-1 (#1344): 2.2.6 writes the bare name there, and OpenCode merges every config file of its
  *  config dir (D-R49-DOCTOR-1339-2), so a native entry in opencode.jsonc counts for the opencode.json list too. */
-function nativePluginsKey(doc: unknown, file: string): boolean {
+function nativePluginsKey(doc: unknown, file: string, bareV1: boolean): boolean {
   const native = (d: unknown) => isObj(d) && [OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_KEY].some((k) => {
     const v = d[k];
-    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k));
+    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k, bareV1));
   });
   if (native(doc)) return true;
   // D-R54-OC-PLUGINS-DIR-1 (#1349): a plugin file of ours in <config dir>/plugins loads the hooks with no list entry.
@@ -339,7 +378,7 @@ function pluginListIssue(h: Extract<HookInstall, { kind: "plugin-list" }>): stri
   const cur = isObj(doc) ? doc[h.key[0]] : undefined;
   const list = Array.isArray(cur) ? cur : [];
   const listed = list.includes(h.entry);
-  if (listed && nativePluginsKey(doc, h.file)) return `${h.file}: context-mode loads twice (native entry and ${h.entry}), every hook fires twice; run: context-mode setup`;
+  if (listed && nativePluginsKey(doc, h.file, opencodeBareLoadsV1(h.cache))) return `${h.file}: context-mode loads twice (native entry and ${h.entry}), every hook fires twice; run: context-mode setup`;
   // D-R54-OC-PLUGINS-DIR-1 (review round 2): the global entry loads the hooks in every project, a project plugins file
   // only in its own project, so the fix is to remove the project file (setup never edits a project file).
   const proj = listed ? projectPluginFile(h) : undefined;
@@ -370,11 +409,33 @@ function planHookInstall(row: CheckRow, edits: FileEdit[], env: SetupContext["en
     planJsonKeys(row, edits, h.file, fileFormat(row, h.file), (doc) => {
       const cur = doc[h.key[0]];
       const list = Array.isArray(cur) ? cur : [];
-      const want = wantedPluginList(list, h.entry, nativePluginsKey(doc, h.file));
+      const bareV1 = opencodeBareLoadsV1(h.cache);
+      const want = wantedPluginList(list, h.entry, nativePluginsKey(doc, h.file, bareV1), bareV1);
       if (cur === undefined && want.length === 0) return [];
       return [[h.key, want.length === list.length && want.every((e, i) => e === list[i]) ? list : want]];
     });
   }
+}
+
+/** D-R133-OC-JSONC-1 (#1497): setup up to 2.2.17 wrote its entries to opencode.json beside the user's opencode.jsonc, and
+ *  OpenCode 1.19.5 takes the plugin list of opencode.jsonc alone. Setup now writes opencode.jsonc (the readHostConfig pick),
+ *  so it moves its own MCP entry and plugin entry out of that opencode.json; every user key and entry there stays. */
+function planOpencodeJson(row: CheckRow, edits: FileEdit[]): void {
+  const h = row.hookInstall;
+  if (row.id !== "opencode" || h.kind !== "plugin-list" || path.basename(h.file) !== OPENCODE_CONFIG_FILES[0]) return;
+  const json = path.join(path.dirname(h.file), OPENCODE_CONFIG_FILES[1]);
+  if (readOr(json) === undefined) return;
+  planJsonKeys(row, edits, json, "jsonc", (doc) => {
+    const out: [readonly string[], unknown][] = [];
+    const mcp = doc.mcp;
+    if (isObj(mcp) && opencodeMcpOwn(mcp[SERVER_KEY])) out.push([Object.keys(mcp).length === 1 ? ["mcp"] : ["mcp", SERVER_KEY], undefined]);
+    const list = doc[h.key[0]];
+    if (Array.isArray(list)) {
+      const kept = list.filter((e) => e !== h.entry && !isStaleOwnPlugin(e, h.entry));
+      if (kept.length !== list.length) out.push([h.key, kept.length ? kept : undefined]);
+    }
+    return out;
+  });
 }
 
 /** ADR-0020 skill channel: <dir>/<name>/SKILL.md rendered with the agent's tool name prefix. */
@@ -407,11 +468,12 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
     const before = readOr(c.file);
     let res;
     try { res = editHostConfigText(row.id, c.file, before ?? "", c.format, ownConfigEdits(row, c, before ?? "")); }
-    catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, c.file)); throw e; }
-    if (res.edits.length) edits.push({ file: c.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })) });
+    catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, c.file, e)); throw e; }
+    if (res.edits.length) edits.push({ file: c.file, before, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })), format: c.format });
   }
   for (const hf of row.hookFiles) { const e = planHookFile(row, hf); if (e) edits.push(e); }
   planHookInstall(row, edits, env);
+  planOpencodeJson(row, edits);
   planSkills(row, edits);
   const cli = row.config || !row.cli || listed ? [] : row.cli.install;
   // D-US-1: a listed plugin whose copy is older than the package gets the host's own update command, not a reinstall.
@@ -423,8 +485,8 @@ function planRow(row: CheckRow, listed: boolean, stale: boolean, env: SetupConte
 
 // ---------- verify ----------
 
-function listCheck(row: CheckRow, env: SetupContext["env"]): Check | undefined {
-  const ls = listState(row, env);
+function listCheck(row: CheckRow, ctx: SetupContext): Check | undefined {
+  const ls = listState(row, ctx);
   return ls.noList ? undefined : ls.check;
 }
 
@@ -505,17 +567,64 @@ const HOST_BROKEN: Partial<Record<string, readonly { text: string; prefix: strin
   copilot: [
     { text: "no platform package found", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @github/copilot" },
     { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" },
+    // #1514 D-1514-COPILOT-NO-MCP-1: Copilot CLI 0.0.353 has no `mcp` subcommand; `copilot mcp list` exits 1 with "error:
+    // Invalid command format." Setup installs through `copilot mcp add` (ADR-0023), so the host's own update comes first.
+    { text: "Invalid command format", prefix: "copilot needs an update for copilot mcp add: run ", fix: "npm install -g @github/copilot" },
   ],
+  // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
+  // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
+  omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }],
+  // #1475 D-1475-HOST-NO-START-1: Node stops each launcher before the host runs. @openai/codex bin/codex.js throws
+  // "Missing optional dependency @openai/codex-<platform>. Reinstall Codex: <pm> install -g @openai/codex@latest" when its
+  // platform package is gone; npm's gemini shim runs a @google/gemini-cli bundle/gemini.js that is gone (MODULE_NOT_FOUND).
+  // #1496 #1492 D-1496-HOST-NO-ENTRY-1: npm's codex/qwen shim runs node on an entry file that is gone (CJS "Cannot find
+  // module"); #1488: a gemini bundle imports a package that is gone (ESM "Cannot find package"). Node prints both before
+  // the host runs.
+  // #1522 D-1522-HOST-NO-BINARY-1: older @openai/codex launchers (0.130.0) spawn vendor/<triple>/codex/codex with no check
+  // first; with that binary gone Node prints "Error: spawn <path> ENOENT" (EACCES alike) and the launcher exits 1.
+  codex: [
+    { text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+    { text: "Error: spawn ", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+  ],
+  gemini: [
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
+    { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
+  ],
+  qwen: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @qwen-code/qwen-code@latest" }],
 };
-function hostBroken(bin: string, out: string): string | undefined {
+const NPM_GLOBAL_ADD = "npm install -g ";
+const BUN_GLOBAL_ADD = "bun add -g ";
+const BUN_HOME_DIR = ".bun";
+/** #1488: a host that Bun installed (its launcher under ~/.bun) gets Bun's own global install line, not npm's. */
+function nativeFix(fix: string, file: string | undefined): string {
+  const bun = file !== undefined && path.resolve(file).split(path.sep).includes(BUN_HOME_DIR);
+  return bun && fix.startsWith(NPM_GLOBAL_ADD) ? BUN_GLOBAL_ADD + fix.slice(NPM_GLOBAL_ADD.length) : fix;
+}
+function hostBroken(bin: string, out: string, env: SetupContext["env"]): string | undefined {
   const b = HOST_BROKEN[bin]?.find((e) => out.includes(e.text));
   if (!b) return undefined;
   const lines = out.trim().split("\n");
-  return `${b.prefix}${b.fix} (${(lines.find((l) => l.includes(b.text)) ?? lines[0]).trim()})`;
+  return `${b.prefix}${nativeFix(b.fix, hostBin(bin, env).file)} (${(lines.find((l) => l.includes(b.text)) ?? lines[0]).trim()})`;
 }
 
 /** D-1413-CODEX-LIST-1 (#1413), codex-rs/cli/src/mcp_cmd.rs run_get: `codex mcp get <name> --json` prints the server
  *  object ({ name, enabled, transport, ... }), or exits 1 with "Error: No MCP server named '<name>' found." on stderr. */
+/** #1467 D-1467-INSTALL-EXIT-1: the install failure names what the host said (stderr, else its first stdout line, else
+ *  "no output"), then the host file setup ran and its --version line, so a report shows which host gave the exit. */
+function installExitLine(bin: string, file: string | undefined, args: string[], r: ReturnType<typeof spawnSync>, env: SetupContext["env"]): string {
+  const said = `${r.stderr}`.trim() || `${r.stdout}`.trim().split("\n")[0] || "no output";
+  const v = runBin(bin, ["--version"], env);
+  const version = v.status === 0 ? `${v.stdout}`.trim().split("\n")[0] : "";
+  return `${bin} ${args.join(" ")} exited ${r.status}: ${said} (${[file ?? bin, version].filter(Boolean).join(" ")})`;
+}
+
+/** D-1467-QWEN-LINK-GONE-1: the qwen link to a source dir with no qwen-extension.json, as a reason and the steps that clear it. */
+function qwenGone(row: CheckRow, ctx: SetupContext): { reason: string; fix: string } | undefined {
+  const g = row.id === "qwen" ? qwenLinkGone(ctx.env, ctx.home, SERVER_KEY, ctx.pkgDir) : undefined;
+  return g && { reason: `qwen keeps a link to ${g.source} (${g.file}); qwen needs ${path.join(g.source, "qwen-extension.json")} there to remove it`, fix: g.fix };
+}
+
 function codexGetCheck(what: string, r: ReturnType<typeof spawnSync>): Check {
   let doc: unknown;
   try { doc = JSON.parse(`${r.stdout}`); } catch { doc = undefined; }
@@ -537,21 +646,35 @@ function extensionListAnswered(out: string): boolean {
   });
 }
 
-const GEMINI_INSTALL_META = ".gemini-extension-install.json";
-/** #1428 D-1428-GEMINI-LINK-LIST-1: `gemini extensions link <pkgDir>` writes <gemini dir>/extensions/<name>/
- *  .gemini-extension-install.json { source: <pkgDir>, type: "link" }. With no list answer, that file and the package hook
- *  file show what gemini loads. */
-function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
-  const file = path.join(geminiDirOf(ctx.env, ctx.home), "extensions", SERVER_KEY, GEMINI_INSTALL_META);
+/** #1428 D-1428-GEMINI-LINK-LIST-1, r129: `gemini|qwen extensions link <pkgDir>` writes <host dir>/extensions/<name>/
+ *  .<host>-extension-install.json { source: <pkgDir>, type: "link" }. manifest: D-1467-QWEN-LINK-GONE-1, qwen loads a link
+ *  only while its source holds qwen-extension.json. */
+interface ExtensionRecord { dir: string; file: string; manifest?: string }
+function extensionRecord(id: string, env: SetupContext["env"], home: string): ExtensionRecord | undefined {
+  const at = (root: string, meta: string, manifest?: string): ExtensionRecord => {
+    const dir = path.join(root, "extensions", SERVER_KEY);
+    return { dir, file: path.join(dir, meta), manifest };
+  };
+  if (id === "gemini") return at(geminiDirOf(env, home), ".gemini-extension-install.json");
+  return id === "qwen" ? at(qwenUserDir(env, home), ".qwen-extension-install.json", "qwen-extension.json") : undefined;
+}
+/** The record links the extension to this package dir (and the dir holds the host manifest where the host needs it). */
+function linksHere(rec: ExtensionRecord, pkgDir: string): boolean {
   let doc: unknown;
-  try { doc = JSON.parse(readOr(file) ?? ""); } catch { doc = undefined; }
-  const linked = isObj(doc) && doc.type === "link" && typeof doc.source === "string" && path.resolve(doc.source) === path.resolve(ctx.pkgDir);
-  if (!linked) return { name: "hook-registered", ok: false, detail: `${file} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL.gemini[0]}` };
+  try { doc = JSON.parse(readOr(rec.file) ?? ""); } catch { return false; }
+  return isObj(doc) && doc.type === "link" && typeof doc.source === "string" && path.resolve(doc.source) === path.resolve(pkgDir)
+    && (rec.manifest === undefined || existsSync(path.join(pkgDir, rec.manifest)));
+}
+/** With no list answer, the link record and the package hook file show what the host loads. */
+function linkedExtension(row: CheckRow, ctx: SetupContext): Check {
+  const rec = extensionRecord(row.id, ctx.env, ctx.home);
+  if (!rec || !linksHere(rec, ctx.pkgDir)) return { name: "hook-registered", ok: false, detail: `${rec?.file ?? row.id} does not link ${ctx.pkgDir}; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   const n = row.nativePlugin;
   return n ? diskHookCheck(row, n, ctx.pkgDir) : { name: "hook-registered", ok: true };
 }
 /** One run of the host list command (claude plugin list takes ~1.8 s): the list check and the plugin status share it. */
-function listState(row: CheckRow, env: SetupContext["env"]): ListState {
+function listState(row: CheckRow, ctx: SetupContext): ListState {
+  const env = ctx.env;
   const l = row.listCommand;
   if (!l || !hostBin(l.bin, env).file) return { status: undefined };
   if (row.id === "opencode") {
@@ -562,11 +685,45 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   const what = `${l.bin} ${l.args.join(" ")}`;
   // D-1413-CODEX-LIST-1: a list killed at the budget says nothing about our entry; the detail names the timeout.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
-    return { check: { name: "list", ok: false, detail: `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` }, status: undefined };
+    const late = `${what} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"})`;
+    // #1476 D-1476-PI-LIST-DISK-1 (as D-1428-GEMINI-LINK-LIST-1): pi resolves every user package before it lists (a network
+    // install on a first run), so the list can miss the budget. The packages[] entry `pi install` wrote (D-R38-PI-D3-1) is
+    // what pi loads: with it the list check is a WARN that names the timeout and the file; without it the check stays red.
+    if (row.id === "pi") {
+      const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
+      return { check: file
+        ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` }
+        : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: undefined };
+    }
+    // r129 (as #1476): a loaded runner kept qwen's list (about 1 s) past the budget. The link record `qwen extensions link`
+    // wrote is what qwen loads: with it the list check is a WARN that names the timeout and the file, and hook-registered
+    // reads the package hook file (noList, D-1428-GEMINI-LINK-LIST-1); without it the check stays red.
+    // #1512 D-1512-GEMINI-LIST-DISK-1: `gemini extensions link` writes the same record, so gemini takes the same read.
+    const rec = extensionRecord(row.id, env, ctx.home);
+    if (rec) {
+      return linksHere(rec, ctx.pkgDir)
+        ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the link in ${rec.file} on disk` }, status: undefined, noList: true }
+        : { check: { name: "list", ok: false, detail: `${late}, and ${rec.file} does not link ${ctx.pkgDir}; run it in a terminal` }, status: undefined };
+    }
+    // #1508 D-1508-CC-LIST-DISK-1 (as #1476): Claude Code's list ran past the budget on a slow host. The user entry
+    // `claude plugin install` wrote to installed_plugins.json, with its installPath on disk, is what Claude Code loads, and
+    // enabledPlugins in settings.json is its status: with it the list check is a WARN that names the timeout and the file;
+    // without it the check stays red, so setup installs and doctor says "not set up".
+    const c = row.copy;
+    if (c) {
+      const live = liveClaudeInstall(claudeDirOf(env, ctx.home), process.cwd());
+      return live
+        ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${live.key} entry in ${c.file} on disk` }, status: live.enabled ? "enabled" : "disabled" }
+        : { check: { name: "list", ok: false, detail: `${late}, and ${c.file} has no ${c.plugin} entry whose installPath is on disk; run it in a terminal` }, status: undefined };
+    }
+    return { check: { name: "list", ok: false, detail: `${late}; run it in a terminal` }, status: undefined };
   }
-  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // Gemini 0.65.0 writes the list to stderr (D-INST-2), so both streams count.
   const out = `${r.stdout}${r.stderr}`;
+  // #1475 D-1475-HOST-NO-START-1: a host that cannot start found nothing; its own cause line and fix are the answer.
+  const broken = r.status === 0 ? undefined : hostBroken(l.bin, out, env);
+  if (broken) return { check: { name: "list", ok: false, detail: broken }, status: undefined, broken };
+  if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r), status: undefined };
   // #1428 D-1428-GEMINI-LINK-LIST-1 (as D-1386-OC-LIST-EXIT-1): no list says nothing about our entry. The list check is a
   // WARN that quotes gemini's own lines; hook-registered reads the link on disk. A list without our entry stays red.
   // An exit-0 answer that names context-mode stays a list hit, as before #1428.
@@ -576,7 +733,7 @@ function listState(row: CheckRow, env: SetupContext["env"]): ListState {
   }
   const ok = r.status === 0 && out.includes("context-mode");
   const check: Check = { name: "list", ok, detail: ok ? undefined : `${what} does not list context-mode` };
-  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined, broken: r.status === 0 ? undefined : hostBroken(l.bin, out) };
+  return { check, status: r.status === 0 ? statusOf(row, `${r.stdout}`) : undefined };
 }
 
 
@@ -726,7 +883,7 @@ function hookRound(row: CheckRow, env: SetupContext["env"]): Check {
     let t = performance.now();
     const r = spawnSync(cmd[0], cmd.slice(1), { env, input, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
     wall.push(performance.now() - t);
-    if (r.status !== 0) return { name: "hook", ok: false, detail: `hook exited ${r.status}: ${`${r.stderr}`.trim()}` };
+    if (r.status !== 0) return { name: "hook", ok: false, detail: hookExitLine({ status: r.status, signal: r.signal, error: r.error, stdout: "", stderr: `${r.stderr ?? ""}` }, VERIFY_TIMEOUT_MS) };
     const out = `${r.stdout}`.trim(); // the golden payload is a harmless shell call: no answer, or one JSON object
     if (out) { let j: unknown; try { j = JSON.parse(out); } catch { /* below */ } if (!isObj(j)) return { name: "hook", ok: false, detail: `hook answer is not a JSON object: ${out.slice(0, 200)}` }; }
     t = performance.now();
@@ -755,11 +912,20 @@ function hookCheck(row: CheckRow, env: SetupContext["env"]): Check {
   return best as Check;
 }
 
+const OPENCODE_SERVERS_KEY: readonly string[] = Object.freeze(["mcp", "servers", SERVER_KEY]);
+const OPENCODE_SERVERS_WORD = `"${OPENCODE_SERVERS_KEY[1]}"`;
 /** #1327 D-1327-CODEX-ENV-1: the config edits for a row, with the env table and env_vars list the user keeps on the codex
  *  MCP entry (other vars, Codex forwards these to the server) merged in; setup sets only its own CODEX_HOME key.
  *  #1359 D-1359-CODEX-TOOLS-1: the user's tools table (per-tool approval_mode) is kept as it is. */
 function ownConfigEdits(row: CheckRow, c: NonNullable<CheckRow["config"]>, text: string): [readonly string[], unknown][] {
   const edits = configEdits(c);
+  if (row.id === "opencode" && isObj(c.value) && text.includes(OPENCODE_SERVERS_WORD)) { // no V2 map named: no second parse
+    // #1515 D-1515-OC2-MCP-SERVERS-1: OpenCode 2 loads mcp.servers.<name> too. A local entry of ours there is the one setup
+    // checks and keeps: only its command is set, the user's other options stay, and no second entry goes to mcp.<name>.
+    let v2: unknown;
+    try { v2 = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), OPENCODE_SERVERS_KEY); } catch { return edits; }
+    return isObj(v2) && v2.type === c.value.type ? [[OPENCODE_SERVERS_KEY, { ...v2, command: c.value.command }], ...edits.slice(1)] : edits;
+  }
   if (row.id !== "codex" || !isObj(c.value)) return edits;
   let cur: unknown;
   try { cur = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), c.key); } catch { return edits; }
@@ -825,7 +991,7 @@ export function hookRunsCheck(row: CheckRow, env: SetupContext["env"]): Check {
     delete sampleEnv.CLAUDE_PROJECT_DIR; // the sample project is the payload cwd, never the caller's project
     const cmd = row.hookRunCommand;
     const r = spawnSync(cmd[0], cmd.slice(1), { env: sampleEnv, cwd: proj, input: JSON.stringify(payload), encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
-    const bad = sampleVerdict(row.id, effect, text, { status: r.status, stdout: `${r.stdout ?? ""}`, stderr: `${r.stderr ?? ""}` });
+    const bad = sampleVerdict(row.id, effect, text, { status: r.status, signal: r.signal, error: r.error, stdout: `${r.stdout ?? ""}`, stderr: `${r.stderr ?? ""}` }, VERIFY_TIMEOUT_MS);
     return bad === null ? { name: "hook-runs", ok: true } : { name: "hook-runs", ok: false, detail: bad };
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -883,7 +1049,20 @@ type NativeState = "enabled" | "disabled" | undefined;
 /** stopped: the list command ended early (signal or spawn error) after it named the plugin (D-1322-LIST-SIZE-1), or a gemini
  *  extension on disk is missing from a list that answered with an error (D-1378-GEMINI-LIST-ERR-1). */
 /** disk: #1378 D-1378-GEMINI-DISK-1, the list did not answer but the extension is on disk; doctor checks it there. */
-interface NativeStatus { state: NativeState; workspaceOff: boolean; hookGate?: string; stopped?: string; disk?: DiskExtension }
+/** listed: the list check read from the host's own record when its list missed the budget (D-1510-ZCODE-LIST-DISK-1). */
+interface NativeStatus { state: NativeState; workspaceOff: boolean; hookGate?: string; stopped?: string; disk?: DiskExtension; listed?: Check }
+
+/** #1510 D-1510-ZCODE-LIST-DISK-1: ZCode's install record <home>/.zcode/cli/plugins/installed_plugins.json { plugins: [{ id,
+ *  installPath, marketplace }] } (zai-org/ZCode installedPluginRoots.ts: an entry counts with all three strings and an absolute
+ *  installPath). Our entry, and whether its installPath is on disk; undefined: no entry of ours. */
+function zcodeInstall(home: string, plugin: string): { file: string; live: boolean } | undefined {
+  const file = path.join(home, ...AGENT_HOME_DIR.zcode, "cli", HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE);
+  let doc: unknown;
+  try { doc = JSON.parse(readOr(file) ?? ""); } catch { return undefined; }
+  const mine = isObj(doc) && Array.isArray(doc.plugins) ? doc.plugins.find((p) => isObj(p) && p.id === plugin
+    && typeof p.installPath === "string" && path.isAbsolute(p.installPath) && typeof p.marketplace === "string") : undefined;
+  return isObj(mine) ? { file, live: existsSync(mine.installPath as string) } : undefined;
+}
 interface DiskExtension { dir: string; note: string; enablement: string }
 
 /** D-1322-LIST-SIZE-1, codex plugin list --json (codex-rs/cli/src/plugin_cmd.rs JsonPluginListOutput): { installed: [{ pluginId,
@@ -984,10 +1163,10 @@ function diskHookCheck(row: CheckRow, n: NativePlugin, dir: string): Check {
   const name = "hook-registered";
   const file = path.join(dir, n.hooksVia);
   const text = readOr(file);
-  if (text === undefined) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL.gemini[0]}` };
+  if (text === undefined) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   let doc: unknown;
-  try { doc = JSON.parse(text); } catch { return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL.gemini[0]}` }; }
-  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL.gemini[0]}` };
+  try { doc = JSON.parse(text); } catch { return { name, ok: false, detail: `${file} is not valid JSON; run: ${NATIVE_INSTALL[row.id]?.[0]}` }; }
+  return holdsOwn(doc, row.id) ? { name, ok: true } : { name, ok: false, detail: `${file} holds no ${AGENT_FLAG} ${row.id} hook; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
 }
 
 /** #1378 D-1378-GEMINI-DISK-1: the row as the extension on disk runs it (server and hook bundles under plugins/claude-code). */
@@ -1001,7 +1180,7 @@ function diskRow(row: CheckRow, n: NativePlugin, dir: string): CheckRow {
 }
 
 /** The host's own install as its list command shows it (undefined: not listed in that form, setup owns the agent). */
-function nativeState(row: CheckRow, env: SetupContext["env"], home: string): NativeStatus {
+function nativeState(row: CheckRow, env: SetupContext["env"], home: string, pkgDir: string): NativeStatus {
   const none: NativeStatus = { state: undefined, workspaceOff: false };
   const n = row.nativePlugin;
   if (!n || !hostBin(n.bin, env).file) return none;
@@ -1014,7 +1193,20 @@ function nativeState(row: CheckRow, env: SetupContext["env"], home: string): Nat
   }
   // D-1427-CODEX-PLUGIN-SCOPE-1: a list killed at the budget said nothing; the setup-path fallback would hide the timeout.
   if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
-    return { ...none, stopped: `${[n.bin, ...n.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"}); run it in a terminal` };
+    // r129: an extension host keeps each extension in <host dir>/extensions/<name>. With no such dir, or our own link there,
+    // there is no native install to hide: the setup path links or verifies it, and its list check names the timeout.
+    const rec = n.format === "extension" ? extensionRecord(row.id, env, home) : undefined;
+    if (rec && (!existsSync(rec.dir) || linksHere(rec, pkgDir))) return none;
+    const late = `${[n.bin, ...n.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1000} s (${r.signal ?? "timeout"})`;
+    // #1510 D-1510-ZCODE-LIST-DISK-1 (as D-1508-CC-LIST-DISK-1): `zcode plugins list` also prepares ZCode's builtin plugins,
+    // so it can miss the budget. ZCode's own install record is what it loads: no entry of ours, nothing native to hide (the
+    // setup path); our entry with its installPath on disk, the list check is a WARN that names the timeout and the file.
+    if (n.format === "json") {
+      const z = zcodeInstall(home, n.plugin);
+      if (z === undefined) return none;
+      if (z.live) return { state: "enabled", workspaceOff: false, listed: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${n.plugin} entry in ${z.file} on disk` } };
+    }
+    return { ...none, stopped: `${late}; run it in a terminal` };
   }
   if (n.format === "extension") {
     // Gemini 0.65.0 writes the extension list to stderr (D-INST-2).
@@ -1042,7 +1234,7 @@ function nativeRow(row: CheckRow, n: NativePlugin): CheckRow {
  *  disabled extension is a FAIL that names the host's enable command: setup cannot link over it (D-NI-EXT-DOCTOR-1). */
 async function nativeResult(row: CheckRow, ctx: SetupContext, apply?: { run: Run; dryRun: boolean }): Promise<AgentResult | undefined> {
   const n = row.nativePlugin;
-  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home);
+  const { state, workspaceOff, hookGate, stopped, disk, listed } = nativeState(row, ctx.env, ctx.home, ctx.pkgDir);
   const bin = n ? hostBin(n.bin, ctx.env).file : undefined;
   if (stopped) return { id: row.id, status: "FAIL", v1: [], changes: [], checks: [], bin, reason: stopped };
   if (n?.format === "codex-json" && !bin && codexPluginHomeOf(ctx.pkgDir) !== null) return codexCacheResult(row, ctx, apply);
@@ -1070,7 +1262,7 @@ async function nativeResult(row: CheckRow, ctx: SetupContext, apply?: { run: Run
     res.checks = (await verifyRow(diskRow(row, n, disk.dir), { ...ctx, pkgDir: disk.dir }))
       .map((c) => c.name === "hook-registered" ? diskHookCheck(row, n, disk.dir) : c);
     res.checks.push({ name: "list", ok: true, warn: true, detail: `${disk.note}; doctor checked the extension files on disk` });
-  } else res.checks = await verifyRow(nativeRow(row, n), ctx);
+  } else res.checks = await verifyRow(nativeRow(row, n), ctx, listed && (() => ({ check: listed, status: undefined })));
   if (n.hookTrust) res.checks = withHookTrust(res.checks, hooks, !!apply?.dryRun);
   if (n.format === "extension") res.checks = withHookGate(res.checks, geminiGate(n, ctx, workspaceOff));
   if (n.format === "json") res.checks = withHookGate(res.checks, hookGate);
@@ -1090,12 +1282,12 @@ function codexCacheEdits(row: CheckRow, found: string[]): FileEdit[] {
   const text = c ? readOr(c.file) : undefined;
   if (c && text !== undefined) {
     let cur: unknown;
-    try { cur = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), c.key); } catch { throw new Error(parseFail(row, c.file)); }
+    try { cur = hostConfigValueAt(parseHostConfig(row.id, c.file, text, c.format), c.key); } catch (e) { throw new Error(parseFail(row, c.file, e)); }
     if (cur !== undefined) {
       const res = editHostConfigText(row.id, c.file, text, c.format, [[c.key, undefined]]);
       const run = isObj(cur) ? [cur.command, ...(Array.isArray(cur.args) ? cur.args : [])].filter((x) => typeof x === "string").join(" ") : "";
       found.push(`${c.file}: [${c.key.join(".")}] runs ${run}`);
-      if (res.edits.length) edits.push({ file: c.file, before: text, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })) });
+      if (res.edits.length) edits.push({ file: c.file, before: text, after: res.text, changes: res.edits.map((e) => ({ file: c.file, ...e })), format: c.format });
     }
   }
   const h = row.hookInstall;
@@ -1141,8 +1333,7 @@ async function codexCacheResult(row: CheckRow, ctx: SetupContext, apply?: { run:
       for (const e of edits) {
         assertWritable(row, e.file);
         const raw = readRaw(e.file);
-        apply.run.record({ agent: row.id, file: e.file, existed: raw !== undefined }, raw);
-        atomicWrite(e.file, raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)));
+        apply.run.write(row.id, e.file, raw, raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)), e);
       }
     } catch (e) {
       apply.run.rollback(row.id, ctx.env);
@@ -1160,13 +1351,12 @@ function trustPluginHooks(row: CheckRow, ctx: SetupContext, apply: { run: Run; d
   const text = readOr(file);
   let edit;
   try { edit = editHostConfigText(row.id, file, text ?? "", "toml", pluginTrustEntries(hooks, text ? parseHostConfig(row.id, file, text, "toml") : undefined)); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, file, e)); throw e; }
   if (!edit.edits.length) return [];
   if (!apply.dryRun) {
     assertWritable(row, file);
     const raw = readRaw(file);
-    apply.run.record({ agent: row.id, file, existed: raw !== undefined }, raw);
-    atomicWrite(file, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)));
+    apply.run.write(row.id, file, raw, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "toml", changes: edit.edits });
   }
   return edit.edits.map((e) => ({ file, ...e }));
 }
@@ -1226,30 +1416,29 @@ async function enableCopilotHooks(row: CheckRow, ctx: SetupContext, run: Run): P
   if (!keys.length) return [];
   const text = readOr(settings);
   let doc: unknown = {};
-  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, settings, text, "jsonc"); } catch { throw new Error(parseFail(row, settings)); } }
+  if (text !== undefined && text.trim() !== "") { try { doc = parseHostConfig(row.id, settings, text, "jsonc"); } catch (e) { throw new Error(parseFail(row, settings, e)); } }
   if (!isObjSetup(doc)) throw new Error(parseFail(row, settings));
   const cur = Array.isArray(doc.disabledHooks) ? doc.disabledHooks : [];
   const next = cur.filter((k) => !keys.includes(k as string));
   if (next.length === cur.length) return [];
   let edit;
   try { edit = editHostConfigText(row.id, settings, text ?? "", "jsonc", [[["disabledHooks"], next]]); }
-  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, settings)); throw e; }
+  catch (e) { if (e instanceof CtxError) throw new Error(parseFail(row, settings, e)); throw e; }
   assertWritable(row, settings);
   makeCopilotDirs([settings], ctx);
   const raw = readRaw(settings);
-  run.record({ agent: row.id, file: settings, existed: raw !== undefined }, raw);
-  atomicWrite(settings, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)));
+  run.write(row.id, settings, raw, raw === undefined ? edit.text : withLayout(edit.text, hostLayout(raw)), { format: "jsonc", changes: edit.edits });
   return edit.edits.map((e) => ({ file: settings, ...e }));
 }
 const isObjSetup = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** D-OMP-DOCTOR-PERF-1: one doctor call reads the host list at most once; plan and verify share it. Never kept past the call. */
-function listOnce(row: CheckRow, env: SetupContext["env"]): () => ListState {
+function listOnce(row: CheckRow, ctx: SetupContext): () => ListState {
   let ls: ListState | undefined;
-  return () => (ls ??= listState(row, env));
+  return () => (ls ??= listState(row, ctx));
 }
 
-async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx.env)): Promise<Check[]> {
+async function verifyRow(row: CheckRow, ctx: SetupContext, list: () => ListState = () => listState(row, ctx)): Promise<Check[]> {
   const env = ctx.env;
   const checks: Check[] = [parseCheck(row)];
   const ls = list();
@@ -1291,21 +1480,135 @@ class Run {
     this.manifest.entries.push(e);
     this.save();
   }
-  rollback(agent: AgentId, env: SetupContext["env"]): void {
-    if (!this.manifest) return;
-    undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
+  /** Back up `raw`, then write `text`. For a key editor edit (`format` set) the entry also keeps a digest of `text` and the
+   *  keys it set: --remove then tells a file nobody changed since setup from one the host or the user edited (D-OC2-REMOVE-1). */
+  write(agent: AgentId, file: string, raw: string | undefined, text: string, edit: { format?: HostConfigFormat; changes: readonly Change[] }): void {
+    const keys = edit.format === undefined ? undefined : edit.changes.map((c): KeyEdit => ({ path: String(c.path), before: c.before, after: c.after }));
+    this.record({ agent, file, existed: raw !== undefined, ...(keys ? { wrote: digest(text), format: edit.format, keys } : {}) }, raw);
+    atomicWrite(file, text);
+  }
+  /** Returns the host undo commands that did not finish (#1476 D-1476-PI-UNDO-1). */
+  rollback(agent: AgentId, env: SetupContext["env"]): string[] {
+    if (!this.manifest) return [];
+    const left = undo(this.dir, this.manifest.entries.filter((e) => e.agent === agent), env);
     this.manifest.entries = this.manifest.entries.filter((e) => e.agent !== agent);
     this.save();
+    return left;
   }
 }
 
-function undo(dir: string, entries: Entry[], env: SetupContext["env"]): void {
+/** #1476 D-1476-PI-UNDO-1: a host undo command (`pi remove`) resolves packages as its install does, so it gets the install
+ *  budget; one that still does not finish is returned, so the result names it. */
+function undo(dir: string, entries: Entry[], env: SetupContext["env"]): string[] {
+  const left: string[] = [];
   for (const e of [...entries].reverse()) {
-    if (e.undo) { runBin(e.undo.bin, e.undo.args, env); continue; }
+    if (e.undo) {
+      const r = runBin(e.undo.bin, e.undo.args, env, undefined, INSTALL_TIMEOUT_MS);
+      if (r.error || r.status !== 0) left.push([e.undo.bin, ...e.undo.args].join(" "));
+      continue;
+    }
     if (!e.file) continue;
-    if (e.existed && e.backup) atomicWrite(e.file, readFileSync(path.join(dir, e.backup), "utf8"));
+    const base = e.existed && e.backup ? readFileSync(path.join(dir, e.backup), "utf8") : undefined;
+    const now = e.keys !== undefined ? readRaw(e.file) : undefined;
+    if (now !== undefined && digest(now) !== e.wrote) { undoKeys(e, now, base); continue; } // D-OC2-REMOVE-1
+    if (base !== undefined) atomicWrite(e.file, base);
     else unlinkWithRetry(e.file); // D-WIN-ATOMIC-4
   }
+  return left;
+}
+
+const digest = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+/** D-OC2-REMOVE-1 (ADR-0019: setup owns only its own keys). The file changed after setup: the host's own remove
+ *  (`opencode plugin remove` leaves "plugins": []) or a user edit. --remove then undoes only the keys setup set, and only
+ *  where they still hold setup's value; a list loses only the items setup added. Every other key, and a key someone
+ *  changed since, stays as it is now. A parent object setup made goes too when it is empty; a file setup made goes when
+ *  it is empty. A file that no longer parses stays as the user has it. */
+function undoKeys(e: Entry, now: string, base: string | undefined): void {
+  const file = e.file!, format = e.format!, text = hostText(now);
+  let res;
+  try {
+    const doc = parseHostConfig(e.agent, file, text, format);
+    const was = base === undefined ? {} : parseHostConfig(e.agent, file, hostText(base), format);
+    res = editHostConfigText(e.agent, file, text, format, keyUndos(doc, was, e.keys!));
+    if (base === undefined && isEmptyDoc(parseHostConfig(e.agent, file, res.text, format))) { unlinkWithRetry(file); return; }
+  } catch { return; }
+  if (!res.edits.length) return;
+  // Setup appends each TOML table after a blank line (replaceToml); the drop keeps those lines, so the end of the file
+  // goes back to the newlines it had before setup.
+  const extra = format === "toml" ? endNewlines(res.text) - Math.max(1, endNewlines(hostText(base ?? ""))) : 0;
+  atomicWrite(file, withLayout(extra > 0 ? res.text.slice(0, -extra) : res.text, hostLayout(now)));
+}
+
+function endNewlines(text: string): number {
+  let n = 0;
+  while (n < text.length && text[text.length - 1 - n] === "\n") n += 1;
+  return n;
+}
+
+const isEmptyDoc = (v: unknown): boolean => isObj(v) && Object.keys(v).length === 0;
+
+/** The value a key setup set goes back to: setup's value gives the value before setup; in a list someone changed, only
+ *  the items setup added go (a list setup made goes when nothing else is in it); in an object that was there before setup
+ *  (a hooks map), each member setup changed goes back the same way; any other value stays. */
+function undoValue(cur: unknown, k: KeyEdit): unknown {
+  if (same(cur, k.after)) return k.before;
+  if (isObj(cur) && isObj(k.after) && isObj(k.before)) {
+    const out: Json = { ...cur };
+    for (const [m, after] of Object.entries(k.after)) {
+      if (same(k.before[m], after) || !(m in out)) continue;
+      const next = undoValue(out[m], { path: m, before: k.before[m], after });
+      if (next === undefined) delete out[m];
+      else out[m] = next;
+    }
+    return out;
+  }
+  if (!Array.isArray(cur) || !Array.isArray(k.after)) return cur;
+  const had = Array.isArray(k.before) ? k.before : [];
+  const added = k.after.filter((x) => !had.some((b) => same(b, x)));
+  const keep = cur.filter((x) => !added.some((a) => same(a, x)));
+  return keep.length === 0 && k.before === undefined ? undefined : keep;
+}
+
+/** The key edits that undo `keys` in `doc` (a parsed host config), with the empty parents setup made (absent in `was`). */
+function keyUndos(doc: unknown, was: unknown, keys: readonly KeyEdit[]): [string[], unknown][] {
+  const out: [string[], unknown][] = [];
+  const after = structuredClone(doc) as Json;
+  const walk = (node: unknown, at: string[]): void => {
+    if (!isObj(node)) return;
+    for (const [k, v] of Object.entries(node)) {
+      const key = [...at, k], joined = key.join(".");
+      const own = keys.find((x) => x.path === joined);
+      if (own === undefined) { if (keys.some((x) => x.path.startsWith(joined + "."))) walk(v, key); continue; }
+      const next = undoValue(v, own);
+      if (same(next, v)) continue;
+      out.push([key, next]);
+      setAt(after, key, next);
+    }
+  };
+  walk(doc, []);
+  for (const [key, next] of [...out]) {
+    if (next !== undefined) continue;
+    for (let n = key.length - 1; n > 0; n--) {
+      const parent = key.slice(0, n);
+      if (!isEmptyDoc(valueAt(after, parent)) || valueAt(was, parent) !== undefined) break;
+      out.push([parent, undefined]);
+      setAt(after, parent, undefined);
+    }
+  }
+  return out;
+}
+
+function valueAt(doc: unknown, key: readonly string[]): unknown {
+  let cur = doc;
+  for (const k of key) { if (!isObj(cur)) return undefined; cur = cur[k]; }
+  return cur;
+}
+function setAt(doc: Json, key: readonly string[], value: unknown): void {
+  const parent = valueAt(doc, key.slice(0, -1));
+  if (!isObj(parent)) return;
+  if (value === undefined) delete parent[key[key.length - 1]];
+  else parent[key[key.length - 1]] = value;
 }
 
 /** D-COPILOT-PRIVATE-DIR-1 (#1432): Copilot CLI makes its storage dir (COPILOT_HOME, else ~/.copilot) with mode 700 and refuses
@@ -1423,7 +1726,7 @@ export async function runSetup(opts: SetupOptions): Promise<SetupResult> {
   return { exitCode: agents.some((a) => a.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : undefined };
 }
 
-async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx.env)): Promise<AgentResult> {
+async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: boolean, list: () => ListState = () => listState(row, ctx)): Promise<AgentResult> {
   const res: AgentResult = { id: row.id, status: "PASS", v1: [], changes: [], checks: [] };
   const needsBin = !row.config && row.cli;
   if (needsBin) {
@@ -1436,29 +1739,43 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   const open = openCopilotDir(row, ctx); // D-COPILOT-PRIVATE-DIR-1: the host refuses this dir, so its mode is the one fix
   if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan: Plan;
+  // #1475 D-1475-HOST-NO-START-1: codex has a config row, so setup reads its list only in verify, after the write (no extra
+  // run); a dry run and doctor (one shared list run) read it first, so a host that cannot start is SKIPPED there too.
+  const readsList = needsBin || (dryRun && row.listCommand?.reader === "codex-mcp-get");
+  let down: string | undefined;
+  const verifyList = (): ListState => { const s = listState(row, ctx); down = s.broken; return s; };
   try {
-    const ls = needsBin ? list() : { status: undefined, check: undefined, broken: undefined };
+    const ls = readsList ? list() : { status: undefined, check: undefined, broken: undefined };
     if (ls.broken) return { ...res, status: "SKIPPED", reason: ls.broken };
-    const listed = ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
+    const listed = !!needsBin && ls.check?.ok === true && (!ls.noList || linkedExtension(row, ctx).ok);
     plan = planRow(row, listed, copyCheck(row, ctx.pkgDir)?.ok === false, ctx.env, listed && ls.status === "disabled");
     if (row.id === "omp") planOmpImport(row, plan.edits, ctx);
   } catch (e) { return { ...res, status: "FAIL", reason: (e as Error).message }; }
   // The config entry is current when the plan changes nothing in that file but codex trust entries.
   const configEdited = (file: string): boolean => plan.edits.some((e) => e.file === file && e.changes.some((c) => !isTrust(row, c)));
-  res.v1 = detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home) }).filter((f) => !(row.config && f.file === row.config.file && !configEdited(f.file)));
-  res.changes = [...plan.edits.flatMap((e) => e.changes), ...[...plan.cli, ...plan.refresh].map((args) => ({ command: [row.cli!.bin, ...args] }))];
+  const v1Now = (): V1Finding[] => detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home), opencodeCacheDir: opencodeCacheDirOf(ctx.env, ctx.home), piAgentDir: piAgentDirOf(ctx.env, ctx.home) }).filter((f) => !(row.config && f.file === row.config.file && !configEdited(f.file)));
+  res.v1 = v1Now();
+  const piUpdate = piNpmUpdate(row, res.v1);
+  res.changes = [...plan.edits.flatMap((e) => e.changes), ...[...plan.cli, ...plan.refresh, ...piUpdate].map((args) => ({ command: [row.cli!.bin, ...args] }))];
   if (dryRun) return res;
+  for (const args of piUpdate) { // #1506: pi's own update, before any write; like a refresh it is recorded, never undone
+    const r = runBin(row.cli!.bin, args, ctx.env, undefined, INSTALL_TIMEOUT_MS);
+    if (r.status !== 0) return { ...res, status: "FAIL", reason: installExitLine(row.cli!.bin, res.bin, args, r, ctx.env), fix: [row.cli!.bin, ...args].join(" ") };
+    run.record({ agent: row.id, ran: { bin: row.cli!.bin, args } });
+    res.v1 = v1Now();
+  }
   try {
     makeCopilotDirs(plan.edits.map((e) => e.file), ctx);
     for (const e of plan.edits) {
       assertWritable(row, e.file);
       const raw = readRaw(e.file); // the backup holds the bytes as they were, BOM and CRLF included
-      run.record({ agent: row.id, file: e.file, existed: raw !== undefined }, raw);
-      atomicWrite(e.file, e.plain || raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)));
+      run.write(row.id, e.file, raw, e.plain || raw === undefined ? e.after : withLayout(e.after, hostLayout(raw)), e);
     }
     for (const args of plan.cli) {
+      const back = row.cli!.undoOf?.(args); // #1519 D-1519-CC-MARKET-UNDO-1: read before the command changes what it reads
       const r = runBin(row.cli!.bin, args, ctx.env, row.cli!.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx.env)?.ok === true)) throw new Error(`${row.cli!.bin} ${args.join(" ")} exited ${r.status}: ${`${r.stderr}`.trim()}`);
+      if (!installExitOk(r.status, r.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli!.bin, res.bin, args, r, ctx.env));
+      if (back) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args: back } });
     }
     if (plan.cli.length) for (const args of row.cli!.remove) run.record({ agent: row.id, undo: { bin: row.cli!.bin, args } });
     const refreshNotes: string[] = [];
@@ -1471,7 +1788,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
       run.record({ agent: row.id, ran: { bin: row.cli!.bin, args } });
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
-    res.checks = await verifyRow(row, ctx);
+    res.checks = await verifyRow(row, ctx, verifyList);
     if (plan.refresh.length) { // the re-check: a copy that is still old after the host's update
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c) => (c.name === "copy" ? w : c));
@@ -1485,11 +1802,14 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
     if (bad.length) throw new Error(bad.map((c) => `${c.name}: ${c.detail}`).join("; "));
   } catch (e) {
     const fix = fixLineOf(row); // before the rollback: it reads the files as setup left them
-    run.rollback(row.id, ctx.env);
+    const left = run.rollback(row.id, ctx.env);
     // D-SETUP-HOST-BROKEN-1: the host broke on the install step itself (the list passed): the same SKIPPED line.
-    const broken = row.cli ? hostBroken(row.cli.bin, (e as Error).message) : undefined;
+    const broken = down ?? (row.cli ? hostBroken(row.cli.bin, (e as Error).message, ctx.env) : undefined);
     if (broken) return { ...res, status: "SKIPPED", reason: broken };
-    return { ...res, status: "FAIL", reason: (e as Error).message, rolledBack: true, ...(fix ? { fix } : {}) };
+    const reason = left.length ? `${(e as Error).message}; to finish the rollback, run: ${left.join("; ")}` : (e as Error).message;
+    const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: the link qwen refused points into a dir that is gone
+    if (gone) return { ...res, status: "FAIL", reason: `${reason}; ${gone.reason}`, rolledBack: true, fix: gone.fix };
+    return { ...res, status: "FAIL", reason, rolledBack: true, ...(fix ? { fix } : {}) };
   }
   return res;
 }
@@ -1513,7 +1833,7 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
     opts.onAgent?.(id, "start");
     const native = await nativeResult(row, ctx);
     if (native) { agents.push(native); opts.onAgent?.(id, "done", native); continue; }
-    const list = listOnce(row, ctx.env); // doctor writes nothing, so the list setupRow read is still true for verify
+    const list = listOnce(row, ctx); // doctor writes nothing, so the list setupRow read is still true for verify
     const res = await setupRow(row, ctx, run, true, list);
     // #1376 D-1376-CODEX-PLUGIN-CACHE-1: an entry of ours that names a server.mjs or hook.mjs that is gone (a Codex plugin
     // update replaced the version dir it pointed into) fails with that path and the fix line.
@@ -1523,8 +1843,16 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
       // Report-only findings (shared temp file, user data dir) are never changed by setup, so they cannot be fixed by it.
       // #1383 D-1383-DOCTOR-V1-DATA-1: a v1 data dir is user data setup keeps (ADR-0017 R6; ctx_upgrade moves it aside,
       // D-SEC-V1-ASIDE-1), so doctor lists it in res.v1 as a note; only old forms (hooks, MCP entries) fail and name setup.
-      if (res.v1.some((f) => !UPGRADE_REPORT_ONLY_REASONS.includes(f.reason) && !UPGRADE_KEEP_ASIDE_REASONS.includes(f.reason))) { res.status = "FAIL"; res.reason = V1_FORM_REASON; }
-      else if (res.changes.length && !onlyTrust(row, res.changes) && !hasPluginIssue(row)) { res.status = "FAIL"; res.reason = notSetUpReason(row, res, ctx.env); }
+      const forms = res.v1.filter((f) => !UPGRADE_REPORT_ONLY_REASONS.includes(f.reason) && !UPGRADE_KEEP_ASIDE_REASONS.includes(f.reason));
+      // #1506 D-1506-PI-NPM-UPDATE-1: when the one old form is pi's 1.x npm package, pi's own update is the fix line.
+      const piFix = forms.length && forms.every((f) => f.reason === V1_REASON.piNpm) ? piNpmUpdate(row, forms)[0] : undefined;
+      if (piFix) { res.status = "FAIL"; res.reason = V1_REASON.piNpm; res.fix = [row.cli!.bin, ...piFix].join(" "); }
+      else if (forms.length) { res.status = "FAIL"; res.reason = V1_FORM_REASON; }
+      else if (res.changes.length && !onlyTrust(row, res.changes) && !hasPluginIssue(row)) {
+        const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: setup again would hit the same refused link
+        res.status = "FAIL"; res.reason = gone?.reason ?? notSetUpReason(row, res, ctx.env);
+        if (gone) res.fix = gone.fix;
+      }
       else {
         res.checks = await verifyRow(row, ctx, list);
         const bad = res.checks.filter((c) => !c.ok);
@@ -1595,6 +1923,12 @@ function hasPluginIssue(row: CheckRow): boolean {
   return h.kind === "plugin-list" && pluginListIssue(h) !== undefined;
 }
 
+/** #1506 D-1506-PI-NPM-UPDATE-1: a v1 npm:context-mode entry (pi's npm dir below 2.x, D-R38-PI-D4-1) gets pi's own
+ *  `pi update npm:context-mode`: one package, the user's entry stays (ADR-0019 D4, ADR-0023 row pi). */
+function piNpmUpdate(row: CheckRow, v1: readonly V1Finding[]): string[][] {
+  return row.id === "pi" && row.cli && v1.some((f) => f.reason === V1_REASON.piNpm) ? [[...PI_NPM_UPDATE_ARGS]] : [];
+}
+
 /** D-HA-CODEX-TRUST-1: the only planned change is a trust entry, so the hooks are there and hook-registered names it. */
 function onlyTrust(row: CheckRow, changes: Change[]): boolean { return changes.every((c) => isTrust(row, c) || isRefresh(row, c)); }
 /** D-US-1: a pending copy refresh is not "not set up": doctor runs verify, whose copy check names the stale version. */
@@ -1615,7 +1949,8 @@ function isTrust(row: CheckRow, c: Change): boolean {
   return h.kind === "file" && h.trust !== undefined && c.file === h.trust && typeof c.path === "string" && c.path.startsWith(CODEX_TRUST_PATH);
 }
 
-/** setup --remove: undo every recorded run, newest first, so each touched file gets its pre-setup bytes back. */
+/** setup --remove: undo every recorded run, newest first. A touched file nobody changed since setup gets its pre-setup bytes
+ *  back; in one the host or the user changed, only setup's own keys are undone (D-OC2-REMOVE-1). */
 export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { exitCode: number; restored: number; error?: string } {
   const env = opts.env ?? process.env;
   const root = dataRootOf(env, opts.home); // #1318 D-DATA-DIR-ENV-1

@@ -17,6 +17,9 @@ var INDEX_WRITE_CHUNK = 1048576;
 var RANGE_READ_TOOLS = Object.freeze(["Read", "view"]);
 var READ_RANGE_KEYS = Object.freeze(["offset", "limit", "view_range"]);
 var SKILL_LOAD_TOOLS = Object.freeze(["Skill"]);
+function SEARCH_TWIN_CALL(searchPath, handle, terms, projectDir) {
+  return "node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
+}
 function shellWord(s) {
   return "'" + s.split("'").join("'\\''") + "'";
 }
@@ -171,7 +174,7 @@ var SQLITE_NOTADB_CODE = 26;
 var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 9;
+var SCHEMA_VERSION = 11;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
 var GIT_DIR_NAME = ".git";
@@ -186,7 +189,7 @@ var PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD";
 var SOURCE_LABEL_MAX_CHARS = 80;
 var PLAIN_OUTPUT_ENV = Object.freeze({ NO_COLOR: "1", FORCE_COLOR: "0" });
 var RUN_USAGE_LINE = "Usage: run.mjs <base64>";
-var SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir]";
+var SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir] [offset]";
 var RUN_FAIL_EXIT = 1;
 var RUN_TIMEOUT_EXIT = 124;
 var RUN_LABEL_PREFIX = "run.mjs:";
@@ -203,6 +206,8 @@ var REQUIRE_SECURITY_ENV = "CONTEXT_MODE_REQUIRE_SECURITY";
 var AGENT_FILE_EXT = ".md";
 var PROJECT_PLUGIN_SCOPES = Object.freeze(["local", "project"]);
 var PLUGIN_SCOPE_RANK = Object.freeze({ local: 0, project: 1, user: 2, managed: 2 });
+var MCP_SERVER_TOOL_PREFIX = "mcp__";
+var SCRIPT_CALL_ID_PREFIXES = Object.freeze(["repl_", "toolu_cc_"]);
 var MCP_HINT_EVERY_DEFAULT = 10;
 function readHintEvery(raw) {
   if (raw === void 0 || raw.trim() === "") return MCP_HINT_EVERY_DEFAULT;
@@ -226,6 +231,7 @@ var DENY_INTENT_DEFAULT = "state what you need";
 var DENY_EXEC_TOOL = "ctx_execute";
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
 var USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern ";
+var USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule ";
 var POLICY_UNREADABLE_LINE = "context-mode: your deny rules could not be read. Fix: run ctx_doctor.";
 var PARSE_ERROR_DENY_LINE = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead.";
 var HOOK_FAIL_TOOL_KEYS = Object.freeze(["tool_name", "toolName", "tool"]);
@@ -300,6 +306,9 @@ var READ_MEDIA_BY_AGENT = Object.freeze({
 });
 var EDIT_TOOLS = Object.freeze(["Write", "Edit"]);
 var EDIT_PATH_KEYS = Object.freeze(["file_path", "path"]);
+var BET_META_PREFIX = "bet:";
+var LOSTBET_META_PREFIX = "lostbet:";
+var SUBAGENT_SOURCE_PREFIX = "subagent:";
 var STATS_COLUMNS = Object.freeze(["Scope", "Produced", "Returned", "Saved", "Reduction %"]);
 var STATS_EMPTY_LINES = Object.freeze([
   "Ready. Your savings show up here after the first tool call.",
@@ -344,6 +353,7 @@ var DOCTOR_LABEL = Object.freeze({
   D11: "shell"
 });
 var ECHO_MAX_BYTES = 256;
+var LABEL_PREVIEW_BYTES = 32;
 var REPORT_SOURCE_LABEL = "ctx_doctor:report";
 var REPORT_POINTER = `ctx_search({queries:["FAIL","PASS","UNKNOWN"], source:${JSON.stringify(REPORT_SOURCE_LABEL)}})`;
 var GIT_LS_REMOTE_TAG_ARGS = Object.freeze(["--tags", "--refs"]);
@@ -518,6 +528,8 @@ var V1_CODEX_SCRIPT_NAMES = Object.freeze([
 ]);
 var V1_CACHE_HEAL_EXTS = Object.freeze([".mjs", ".sh"]);
 var V1_PI_PACKAGE = "npm:context-mode";
+var PI_NPM_UPDATE_ARGS = Object.freeze(["update", V1_PI_PACKAGE]);
+var OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"]);
 var CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR";
 var CODEX_HOME_ENV = "CODEX_HOME";
 var COPILOT_HOME_ENV = "COPILOT_HOME";
@@ -828,6 +840,8 @@ function encodeClaudeShape(ev, d, hasReplace2) {
       return out({ additionalContext: d.text });
     case "deny":
       return out({ permissionDecision: "deny", permissionDecisionReason: d.rewritten === void 0 ? d.reason : d.rewritten + "\n" + d.reason });
+    case "ask":
+      return out({ permissionDecision: "ask", permissionDecisionReason: d.reason });
     case "replace":
       return hasReplace2 && ev.event === "PostToolUse" ? out({ updatedToolOutput: replaceShape(ev, d.output) }) : { stdout: "", exitCode: 0 };
   }
@@ -1016,6 +1030,8 @@ function decode3(raw) {
 }
 function encode3(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY2;
     case "hint":
@@ -1148,6 +1164,8 @@ function decode5(raw) {
 var EMPTY3 = { stdout: "", exitCode: 0 };
 function encode5(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return EMPTY3;
     case "hint":
@@ -1346,6 +1364,8 @@ function decode7(raw) {
 function encode7(ev, d, _extra) {
   if (ev.event === "UserPromptSubmit") return { stdout: d.kind === "hint" ? d.text : "", exitCode: 0 };
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -1437,7 +1457,7 @@ function stdoutFor(ev, d) {
 }
 function encode9(ev, d, _extra) {
   const out = stdoutFor(ev, d);
-  if (d?.kind === "allow") return out;
+  if (d?.kind === "allow" || d?.kind === "ask") return out;
   return { stdout: out.stdout, exitCode: out.exitCode, role: PI_ROLE, content: out.stdout, timestamp: Date.now() };
 }
 function checkPermission(out) {
@@ -1497,6 +1517,8 @@ function decode10(raw) {
 }
 function encode10(ev, d, _extra) {
   switch (d.kind) {
+    case "ask":
+    // D-1465-CC-ASK-1: ask rules come from Claude Code settings only; this host runs the call
     case "allow":
       return { stdout: "", exitCode: 0 };
     case "hint":
@@ -1934,6 +1956,12 @@ var DDL_V9 = `
 ALTER TABLE events ADD COLUMN call_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_events_call_id ON events(call_id) WHERE call_id IS NOT NULL;
 `;
+var DDL_V10 = `
+CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, seq, kind, ok, path, turn);
+`;
+var DDL_V11 = `
+CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
@@ -1943,20 +1971,37 @@ var MIGRATIONS = [
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
-  { version: 9, sql: DDL_V9 }
+  { version: 9, sql: DDL_V9 },
+  { version: 10, sql: DDL_V10, indexesRows: true },
+  { version: 11, sql: DDL_V11, indexesRows: true }
 ];
-function applyMigrations(db, fromVersion) {
+function targetVersion(fromVersion, inCall) {
+  if (!inCall) return SCHEMA_VERSION2;
+  let to = fromVersion;
+  for (const step of MIGRATIONS) {
+    if (step.version <= fromVersion) continue;
+    if (step.indexesRows === true) break;
+    to = step.version;
+  }
+  return to;
+}
+function readable(version) {
+  return version <= SCHEMA_VERSION2 && MIGRATIONS.every((step) => step.version <= version || step.indexesRows === true);
+}
+function applyMigrations(db, fromVersion, opts) {
   if (fromVersion === SCHEMA_VERSION2) return;
   if (fromVersion > SCHEMA_VERSION2) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION2 });
   }
+  const to = targetVersion(fromVersion, opts?.inCall === true);
+  if (to === fromVersion) return;
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion) db.exec(step.sql);
+      if (step.version > fromVersion && step.version <= to) db.exec(step.sql);
     }
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION2}`);
+    db.exec(`PRAGMA user_version = ${to}`);
     db.exec("COMMIT");
   } catch (err) {
     if (db.isTransaction) db.exec("ROLLBACK");
@@ -1971,6 +2016,16 @@ function openReadOnlyHandle(sqlite, path3, opts = {}) {
   const raw = new sqlite.DatabaseSync(path3, { timeout: DB_TIMEOUT_MS });
   if (opts.queryOnly !== false) raw.exec("PRAGMA query_only = ON");
   return raw;
+}
+
+// src/core/store/deferred.ts
+var pending = /* @__PURE__ */ new Map();
+var running = /* @__PURE__ */ new Map();
+function markPending(path3, version) {
+  pending.set(path3, version);
+}
+function settled(path3) {
+  return running.get(path3);
 }
 
 // src/core/store/db.ts
@@ -2040,7 +2095,7 @@ function createAtomically(sqlite, path3) {
   try {
     const raw = new sqlite.DatabaseSync(tmp, { timeout: DB_TIMEOUT_MS });
     try {
-      applyMigrations(raw, readUserVersion(raw));
+      applyMigrations(raw, 0);
     } finally {
       raw.close();
     }
@@ -2055,12 +2110,12 @@ function createAtomically(sqlite, path3) {
     for (const suffix of ["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]) rmSync(tmp + suffix, { force: true });
   }
 }
-function openWritable(sqlite, path3) {
+function openWritable(sqlite, path3, inCall) {
   let raw = null;
   try {
     if (!existsSync(path3)) createAtomically(sqlite, path3);
     raw = new sqlite.DatabaseSync(path3, { timeout: DB_TIMEOUT_MS });
-    applyMigrations(raw, readUserVersion(raw));
+    applyMigrations(raw, readUserVersion(raw), { inCall });
     return raw;
   } catch (err) {
     if (raw) raw.close();
@@ -2071,7 +2126,7 @@ function openReadOnly(sqlite, path3) {
   const raw = openReadOnlyHandle(sqlite, path3);
   try {
     const found = readUserVersion(raw);
-    if (found !== SCHEMA_VERSION) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
+    if (!readable(found)) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
     return raw;
   } catch (err) {
     raw.close();
@@ -2083,6 +2138,8 @@ async function openDb(project, opts) {
   const sqlite = await loadSqlite();
   mkdirSync(project.projectDir, { recursive: true });
   const path3 = project.dbPath;
+  const inCall = opts?.inCall === true && opts.readOnly !== true;
+  if (inCall) await settled(path3);
   const sibling = existsSync(path3 + DB_WAL_SUFFIX) || existsSync(path3 + DB_SHM_SUFFIX);
   if (sibling && !existsSync(path3)) {
     throw new CtxError("DB_GONE");
@@ -2090,10 +2147,14 @@ async function openDb(project, opts) {
   try {
     let raw;
     if (opts?.readOnly === true) {
-      if (!existsSync(path3)) openWritable(sqlite, path3).close();
+      if (!existsSync(path3)) openWritable(sqlite, path3, false).close();
       raw = openReadOnly(sqlite, path3);
     } else {
-      raw = openWritable(sqlite, path3);
+      raw = openWritable(sqlite, path3, opts?.inHook === true || inCall);
+      if (inCall) {
+        const at2 = readUserVersion(raw);
+        if (at2 < SCHEMA_VERSION) markPending(path3, at2);
+      }
     }
     return { raw, projectKey: project.projectKey, path: path3, ...opts?.readOnly === true ? { readOnly: true } : {} };
   } catch (err) {
@@ -2102,6 +2163,7 @@ async function openDb(project, opts) {
   }
 }
 function withWrite(db, fn) {
+  if (db.raw.isTransaction) return fn(db);
   db.raw.exec("BEGIN IMMEDIATE");
   try {
     const result = fn(db);
@@ -2123,6 +2185,57 @@ function closeDb(db) {
     db.raw.close();
   } catch {
   }
+}
+function inWrite(db, fn) {
+  return db.raw.isTransaction ? fn(db) : withWrite(db, fn);
+}
+function metaGet(db, key) {
+  const row = db.raw.prepare("SELECT value FROM meta WHERE key = ?").get(key);
+  return row === void 0 ? null : row.value;
+}
+function metaSet(db, key, v) {
+  inWrite(db, (h) => {
+    h.raw.prepare("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(key, v);
+  });
+}
+
+// src/core/store/lost-bet.ts
+function lostKey(sessionId, key) {
+  return LOSTBET_META_PREFIX + sessionId + ":" + key;
+}
+function isLostBet(db, sessionId, key) {
+  return sessionId !== "" && metaGet(db, lostKey(sessionId, key)) !== null;
+}
+function markLostBet(db, sessionId, key, reason, source) {
+  if (sessionId === "" || key === "") return;
+  try {
+    metaSet(db, lostKey(sessionId, key), JSON.stringify({ at: Date.now(), reason, source }));
+  } catch {
+  }
+}
+function noteBet(db, sessionId, key, source) {
+  if (sessionId === "" || key === "") return;
+  try {
+    metaSet(db, BET_META_PREFIX + sessionId + ":" + key, source);
+  } catch {
+  }
+}
+function betKeyOfSource(db, sessionId, label, handle) {
+  const key = betKeyOfLabel(label);
+  if (key !== null || sessionId === "" || label.startsWith(SUBAGENT_SOURCE_PREFIX)) return key;
+  const lo = BET_META_PREFIX + sessionId + ":";
+  const row = db.raw.prepare("SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? LIMIT 1").get(lo, BET_META_PREFIX + sessionId + ";", handle);
+  return row === void 0 ? null : row.key.slice(lo.length);
+}
+function betKeyOfLabel(label) {
+  if (label.startsWith(SUBAGENT_SOURCE_PREFIX)) return null;
+  const hash = label.lastIndexOf("#");
+  if (hash <= 0) return null;
+  const stem = label.slice(0, hash);
+  const colon = stem.indexOf(":");
+  if (colon <= 0) return null;
+  if (colon + 1 < stem.length || stem.startsWith(MCP_SERVER_TOOL_PREFIX)) return stem;
+  return null;
 }
 
 // src/core/store/words.ts
@@ -3749,7 +3862,9 @@ function reserveSource(db, src, chunks) {
       created_ts: src.createdAt,
       created_at: new Date(src.createdAt).toISOString()
     });
-    return Number(row.id);
+    const id = Number(row.id);
+    if (src.bet !== void 0) noteBet(h, src.sessionId, src.bet, sourceHandle(id));
+    return id;
   });
 }
 function insertChunks(db, id, src, chunks) {
@@ -3813,6 +3928,7 @@ WITH s AS (
   SELECT id, label, created_ts FROM sources
   WHERE created_ts > :after${TL_SCOPE}
     AND (:source IS NULL OR label = :source)
+    AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids)))
     AND label <> :reserved
 )
 SELECT id, label, created_ts FROM s
@@ -3821,7 +3937,7 @@ ORDER BY created_ts ASC, id ASC`;
 var TL_MORE = `
 SELECT EXISTS(SELECT 1 FROM events WHERE created_at > :after${TL_SCOPE} AND (:source IS NULL OR kind = :source))
     OR EXISTS(SELECT 1 FROM sources WHERE created_ts > :after${TL_SCOPE} AND (:source IS NULL OR label = :source)
-                 AND label <> :reserved) AS more`;
+                 AND (:ids IS NULL OR id IN (SELECT value FROM json_each(:ids))) AND label <> :reserved) AS more`;
 var RANK_DDL = `CREATE VIRTUAL TABLE r USING fts5(body, ${FTS_TOKENIZE}, content='')`;
 var RANK_INSERT = "INSERT INTO r(rowid, body) VALUES (?, ?)";
 var RANK_QUERY = "SELECT rowid AS id, bm25(r) AS bm FROM r WHERE r MATCH ?";
@@ -3861,6 +3977,38 @@ function parseSourceHandle(s) {
   }
   return n > 0 && sourceHandle(n) === s ? n : null;
 }
+function groupDigits(n) {
+  const s = String(Math.trunc(n));
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (i > 0 && (s.length - i) % 3 === 0) out += ",";
+    out += s[i];
+  }
+  return out;
+}
+function headBytes(s, max) {
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const n = Buffer.byteLength(ch, "utf8");
+    if (used + n > max) break;
+    out += ch;
+    used += n;
+  }
+  return out;
+}
+function isLongLabel(label) {
+  return Buffer.byteLength(label, "utf8") > ECHO_MAX_BYTES;
+}
+function labelPreview(label) {
+  return "label (" + groupDigits(Buffer.byteLength(label, "utf8")) + " B): " + headBytes(label, LABEL_PREVIEW_BYTES) + "\u2026";
+}
+function shownLabel(label, id) {
+  if (!isLongLabel(label)) return label;
+  return (id === null ? "" : sourceHandle(id) + " ") + "[" + labelPreview(label) + "]";
+}
+var rankClock = { deadline: Number.POSITIVE_INFINITY, stopped: false };
+var RANK_STOPPED = new Error("queryUnits: ranking past its deadline");
 
 // src/core/index/select.ts
 var READ_CHUNKS = "SELECT ord, body FROM chunks WHERE source_id = ?";
@@ -3899,6 +4047,36 @@ function moreLine(intent, label) {
   const source = label === void 0 ? "" : ", source:" + JSON.stringify(label);
   const query = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? "..." : JSON.stringify(intent);
   return "ctx_search({queries:[" + query + "]" + source + "})";
+}
+
+// src/core/store/ordered-read.ts
+var ORDERED_LINE_BACK = 512;
+function bytes(s) {
+  return Buffer.byteLength(s, "utf8");
+}
+function sourceText(db, id) {
+  const rows = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(id);
+  const parts = [];
+  for (let i = 0; i < rows.length; i++) {
+    const body = rows[i].body;
+    parts.push(body);
+    if (i + 1 < rows.length && !body.endsWith("\n") && bytes(body) < MAX_CHUNK_BYTES - 3) parts.push("\n\n");
+  }
+  return parts.join("");
+}
+function pageStart(buf, offset) {
+  let start = Math.min(offset, buf.length);
+  while (start < buf.length && (buf[start] & 192) === 128) start++;
+  return start;
+}
+function pageEnd(buf, start, cap, head2, more) {
+  const total = buf.length;
+  if (head2 + 1 + (total - start) <= cap) return total;
+  let end = start + cap - head2 - 1 - more - 1;
+  while (end > start && (buf[end] & 192) === 128) end--;
+  const nl = buf.lastIndexOf(10, end - 1);
+  if (nl >= start && nl + 1 > end - ORDERED_LINE_BACK) end = nl + 1;
+  return end;
 }
 
 // src/core/policy/decide.ts
@@ -4168,9 +4346,9 @@ function readWord(st, i, depth) {
   }
   return Math.min(j, st.n);
 }
-function readBodies(st, i, pending, out, bodies) {
+function readBodies(st, i, pending2, out, bodies) {
   let at2 = i;
-  for (const h of pending) {
+  for (const h of pending2) {
     const start = at2;
     let found = false;
     while (at2 < st.n) {
@@ -4191,7 +4369,7 @@ function readBodies(st, i, pending, out, bodies) {
       return st.n;
     }
   }
-  pending.length = 0;
+  pending2.length = 0;
   return at2;
 }
 function lexSpan(st, from, inParen, depth, out, bodies) {
@@ -4204,7 +4382,7 @@ function lexSpan(st, from, inParen, depth, out, bodies) {
   let parens = 0;
   let cases = 0;
   let tagStrip = null;
-  const pending = [];
+  const pending2 = [];
   while (i < st.n) {
     const c = s.charAt(i);
     const next = s.charAt(i + 1);
@@ -4225,7 +4403,7 @@ function lexSpan(st, from, inParen, depth, out, bodies) {
       i += s.startsWith(CRLF, i) ? CRLF.length : 1;
       push(out, "op", NEWLINE_OP, start2, i);
       tagStrip = null;
-      if (pending.length > 0) i = readBodies(st, i, pending, out, bodies);
+      if (pending2.length > 0) i = readBodies(st, i, pending2, out, bodies);
       continue;
     }
     if (c === "#") {
@@ -4290,13 +4468,13 @@ function lexSpan(st, from, inParen, depth, out, bodies) {
     const text = s.slice(start, i);
     push(out, "word", text, start, i);
     if (tagStrip !== null) {
-      pending.push({ tag: dequote(text), strip: tagStrip });
+      pending2.push({ tag: dequote(text), strip: tagStrip });
       tagStrip = null;
     }
     if (inParen && text === CASE_WORD) cases++;
     if (inParen && text === ESAC_WORD && cases > 0) cases--;
   }
-  if (pending.length > 0) fail(st, "unterminated-heredoc");
+  if (pending2.length > 0) fail(st, "unterminated-heredoc");
   return st.n;
 }
 function scan(cmd) {
@@ -5292,6 +5470,10 @@ var CLAUDE_CODE_BUILT_INS = Object.freeze({
 function isSubagentCall(ev) {
   return ev.agentId !== void 0 && ev.agentId !== "";
 }
+function isScriptCall(ev) {
+  const id = ev.tool?.callId;
+  return id !== void 0 && SCRIPT_CALL_ID_PREFIXES.some((p) => id.startsWith(p));
+}
 
 // src/core/policy/unwrap.ts
 var NONE = "";
@@ -5539,6 +5721,38 @@ function denyPatternFromAny(text, patterns, from) {
   }
   return null;
 }
+var CODE_WORD_PUNCT = "_-.$";
+var ASCII_LAST = "\x7F";
+var SPACE_OR_TAB = " 	";
+function isCodeWord(ch) {
+  return ch >= "a" && ch <= "z" || ch >= "A" && ch <= "Z" || ch >= "0" && ch <= "9" || ch > ASCII_LAST || CODE_WORD_PUNCT.includes(ch);
+}
+function codeEnds(text, prefix) {
+  const n = text.length;
+  const ends = new Uint8Array(n + 1);
+  ends[n] = 1;
+  for (let k = 0; k < n; k++) {
+    const ch = text[k];
+    if (!isCodeWord(ch) && (prefix || !SPACE_OR_TAB.includes(ch))) ends[k] = 1;
+  }
+  return ends;
+}
+function codeTextHit(text, patterns) {
+  let prefixEnds = null;
+  let exactEnds = null;
+  for (const pattern of patterns) {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== BASH_TOOL || !literalsPresent(p.glob, text)) continue;
+    const prefix = p.glob.endsWith(PREFIX_RULE);
+    const ends = prefix ? prefixEnds ??= codeEnds(text, true) : exactEnds ??= codeEnds(text, false);
+    const body = prefix ? p.glob.slice(0, p.glob.length - PREFIX_RULE.length) : p.glob;
+    const starts = matchStarts(tokenize(body, false), text, false, ends);
+    for (let j = 0; j <= text.length; j++) {
+      if (starts[j] === 1 && (j === 0 || !isCodeWord(text[j - 1]))) return pattern;
+    }
+  }
+  return null;
+}
 var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
 function toSlash(p) {
   return sep === "/" ? p : p.split(sep).join("/");
@@ -5709,9 +5923,9 @@ function isMediaRead(agent, abs) {
   const ext = extname2(abs).toLowerCase();
   const named = types.filter((t) => READ_MEDIA_TYPES[t].exts.includes(ext));
   if (named.length === 0) return false;
-  const bytes2 = head(abs);
-  if (bytes2 === null) return false;
-  return named.some((t) => READ_MEDIA_TYPES[t].sig.every((s) => s.bytes.every((b, i) => bytes2[s.at + i] === b)));
+  const bytes3 = head(abs);
+  if (bytes3 === null) return false;
+  return named.some((t) => READ_MEDIA_TYPES[t].sig.every((s) => s.bytes.every((b, i) => bytes3[s.at + i] === b)));
 }
 
 // src/core/policy/decide.ts
@@ -5732,12 +5946,26 @@ var SED_PRINT = "p";
 var SED_SCRIPT_FLAGS = ["-e", "--expression"];
 var EXE_SUFFIX = ".exe";
 var COMMAND_STARTS = ";&|(`\n\r";
+var PYTHON = "python";
+var NODE_EVAL = ["-e", "--eval", "-p", "--print"];
+var PS_COMMAND = ["-c", "-C", "-command", "-Command"];
+var INLINE_CODE_FLAGS = /* @__PURE__ */ new Map([
+  [PYTHON, ["-c"]],
+  ["py", ["-c"]],
+  ["node", NODE_EVAL],
+  ["bun", NODE_EVAL],
+  ["ruby", ["-e"]],
+  ["perl", ["-e", "-E"]],
+  ["php", ["-r"]],
+  ["pwsh", PS_COMMAND],
+  ["powershell", PS_COMMAND]
+]);
 var ALLOW = Object.freeze({ kind: "allow" });
 var deny = (reason) => ({ kind: "deny", reason });
 var str = (v) => typeof v === "string" ? v : void 0;
 var present = (v) => v !== void 0 && v !== null;
 var has = (list2, v) => list2.includes(v);
-function decide(ev, row, userDeny, root = ev.cwd) {
+function decide(ev, row, userDeny, root = ev.cwd, userAsk = []) {
   const tool = ev.tool;
   if (tool === void 0) return ALLOW;
   const canonical = tool.canonicalName;
@@ -5750,6 +5978,10 @@ function decide(ev, row, userDeny, root = ev.cwd) {
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+    const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
+    if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
+  }
   if (canonical === WEBFETCH) return webFetch(input, row);
   if (canonical === BASH) return bash(ev, row, input, rules, root);
   if (canonical === READ) return read(ev, row, input, root);
@@ -5793,7 +6025,7 @@ function userDenyHit(canonical, input, cwd, rules) {
     if (byFile !== null) return byFile;
     const code = str(input.code);
     if (code === void 0) return null;
-    return isShellLanguage(input.language) ? shellHit(code, rules) : matchesAnyDenyPattern(code, rules);
+    return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
@@ -5817,7 +6049,20 @@ function shellHit(cmd, rules) {
   const parsed = parseShell(cmd);
   if (!parsed.ok) return couldMatchRule(cmd, rules);
   for (const c of unwrap(parsed.commands)) {
-    const h = segmentHit(c, rules);
+    const h = segmentHit(c, rules) ?? inlineCodeHit(c, rules);
+    if (h !== null) return h;
+  }
+  return null;
+}
+function inlineCodeHit(c, rules) {
+  if (rules.length === 0) return null;
+  let name = c.argv0.toLowerCase();
+  if (name.endsWith(EXE_SUFFIX)) name = name.slice(0, name.length - EXE_SUFFIX.length);
+  const flags = INLINE_CODE_FLAGS.get(name.startsWith(PYTHON) ? PYTHON : name);
+  if (flags === void 0) return null;
+  for (let i = 0; i + 1 < c.args.length; i++) {
+    if (!flags.includes(c.args[i])) continue;
+    const h = codeTextHit(c.args[i + 1], rules);
     if (h !== null) return h;
   }
   return null;
@@ -5829,12 +6074,12 @@ function segmentHit(c, rules) {
 function couldMatchRule(text, rules) {
   if (rules.length === 0) return null;
   const from = new Uint8Array(text.length + 1);
-  let pending = false;
+  let pending2 = false;
   for (let k = 0; k <= text.length; k++) {
-    if (k === 0 || COMMAND_STARTS.includes(text.charAt(k - 1))) pending = true;
-    if (pending && (k === text.length || text.charAt(k).trim() !== "")) {
+    if (k === 0 || COMMAND_STARTS.includes(text.charAt(k - 1))) pending2 = true;
+    if (pending2 && (k === text.length || text.charAt(k).trim() !== "")) {
       from[k] = 1;
-      pending = false;
+      pending2 = false;
     }
   }
   return denyPatternFromAny(text, rules, from);
@@ -5928,7 +6173,7 @@ function executeCanOpen(root, abs) {
   }
 }
 function read(ev, row, input, root) {
-  if (!present(input.offset) && !present(input.limit)) {
+  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
     for (const p of readPaths(input)) {
       const abs = resolve5(ev.cwd, p);
       const size = fileSize(abs);
@@ -6417,8 +6662,11 @@ function findGitBash(env) {
   }
   return null;
 }
+var SUPPORTED_LANGUAGES = EXEC_LANGUAGES;
 function noRuntimeError(lang) {
-  return isWin() && WIN_SHELL_LANGS.includes(lang) ? new CtxError("NO_GIT_BASH") : new CtxError("NO_RUNTIME", { lang });
+  if (isWin() && WIN_SHELL_LANGS.includes(lang)) return new CtxError("NO_GIT_BASH");
+  if (SUPPORTED_LANGUAGES.includes(lang)) return new CtxError("NO_RUNTIME", { lang });
+  return new CtxError("INVALID_ARGS", { field: "language " + JSON.stringify(lang), action: "pass " + EXEC_LANGUAGES.join(", ") + ", or the name of a program on PATH" });
 }
 
 // src/core/sandbox/spawn.ts
@@ -6478,7 +6726,7 @@ function runProcess(argv, o) {
     const stdoutChunks = [];
     const stderrChunks = [];
     let killedBy = null;
-    let settled = false;
+    let settled2 = false;
     let held = false;
     let exited = false;
     let graceTimer;
@@ -6489,19 +6737,19 @@ function runProcess(argv, o) {
       if (stopTimer === void 0) stopTimer = setTimeout(() => finishHeld(true), KILL_GRACE_MS);
     };
     const onAbort = () => {
-      if (killedBy !== null || settled) return;
+      if (killedBy !== null || settled2) return;
       killedBy = "cancel";
       clearTimeout(timer);
       kill();
     };
     const timer = setTimeout(() => {
-      if (killedBy !== null || settled) return;
+      if (killedBy !== null || settled2) return;
       killedBy = "timeout";
       kill();
     }, o.timeoutMs);
     const settle = (exitCode) => {
-      if (settled) return;
-      settled = true;
+      if (settled2) return;
+      settled2 = true;
       clearTimeout(timer);
       clearTimeout(graceTimer);
       clearTimeout(drainTimer);
@@ -6516,10 +6764,10 @@ function runProcess(argv, o) {
       });
     };
     const finishHeld = (force = false) => {
-      if (settled) return;
+      if (settled2) return;
       const seen = chunkCount;
       setImmediate(() => {
-        if (settled || !force && chunkCount !== seen) return;
+        if (settled2 || !force && chunkCount !== seen) return;
         held = exited && killedBy === null && !(child.stdout.readableEnded && child.stderr.readableEnded);
         child.stdout.destroy();
         child.stderr.destroy();
@@ -6530,7 +6778,7 @@ function runProcess(argv, o) {
     let chunkCount = 0;
     const bump = () => {
       chunkCount++;
-      if (!exited || settled) return;
+      if (!exited || settled2) return;
       clearTimeout(graceTimer);
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
     };
@@ -6544,7 +6792,7 @@ function runProcess(argv, o) {
     });
     child.on("close", (code) => settle(code));
     child.on("exit", () => {
-      if (settled) return;
+      if (settled2) return;
       exited = true;
       graceTimer = setTimeout(finishHeld, PIPE_EOF_GRACE_MS);
       drainTimer = setTimeout(() => finishHeld(true), PIPE_DRAIN_MAX_MS);
@@ -6591,8 +6839,8 @@ function mdChunks(src, cap, lineCut) {
   const stack = [];
   let title = "";
   let run = [];
-  const push2 = (text, bytes2) => {
-    out.push({ ord: out.length, text, bytes: bytes2, title });
+  const push2 = (text, bytes3) => {
+    out.push({ ord: out.length, text, bytes: bytes3, title });
   };
   const flush = () => {
     if (run.length === 0) return;
@@ -6832,8 +7080,8 @@ function merge(src, blocks, join8, cap, lineCut) {
   let wide;
   let cur;
   let curBytes = 0;
-  const emit = (start, end, bytes2) => {
-    out.push({ ord: out.length, text: src.slice(start, end), bytes: bytes2 });
+  const emit = (start, end, bytes3) => {
+    out.push({ ord: out.length, text: src.slice(start, end), bytes: bytes3 });
   };
   for (const b of blocks) {
     if (cur !== void 0 && !join8) {
@@ -6851,15 +7099,15 @@ function merge(src, blocks, join8, cap, lineCut) {
       cur = void 0;
     }
     let start = b.start;
-    let bytes2 = utf8Bytes(src.slice(b.start, b.end));
-    while (bytes2 > cap) {
+    let bytes3 = utf8Bytes(src.slice(b.start, b.end));
+    while (bytes3 > cap) {
       const cut = cutPoint(src, start, b.end, scratch);
       const nl = lineCut ? src.lastIndexOf("\n", cut.end - 1) : -1;
       if (nl > start) {
         const w = utf8Bytes(src.slice(start, nl + 1));
         emit(start, nl + 1, w);
         start = nl + 1;
-        bytes2 -= w;
+        bytes3 -= w;
         continue;
       }
       if (lineCut) {
@@ -6869,23 +7117,23 @@ function merge(src, blocks, join8, cap, lineCut) {
         if (w <= MAX_CHUNK_BYTES) {
           emit(start, lineEnd, w);
           start = lineEnd;
-          bytes2 -= w;
+          bytes3 -= w;
           continue;
         }
         wide ??= new Uint8Array(MAX_CHUNK_BYTES);
         const big = cutPoint(src, start, lineEnd, wide);
         emit(start, big.end, big.written);
         start = big.end;
-        bytes2 -= big.written;
+        bytes3 -= big.written;
         continue;
       }
       emit(start, cut.end, cut.written);
       start = cut.end;
-      bytes2 -= cut.written;
+      bytes3 -= cut.written;
     }
     if (start >= b.end) continue;
     cur = { start, end: b.end };
-    curBytes = bytes2;
+    curBytes = bytes3;
   }
   if (cur !== void 0) emit(cur.start, cur.end, curBytes);
   return out;
@@ -6946,7 +7194,7 @@ function sourceLabel(command) {
 function moreLine2(bundleDir, sourceId, terms) {
   return RUN_MORE_PREFIX + shellWord(join7(bundleDir, SEARCH_WRAPPER_FILE)) + " " + sourceId + " " + shellWord(terms);
 }
-function bytes(s) {
+function bytes2(s) {
   return Buffer.byteLength(s, "utf8");
 }
 async function runWrapperMain(argv, env) {
@@ -6982,13 +7230,13 @@ async function runWrapperMain(argv, env) {
     if (r.exitCode === null) throw new CtxError("SPAWN_FAILED", { detail: runtime + " gave no exit code in " + cwd });
     const exitCode = r.exitCode;
     const combined = r.stdout.toString("utf8") + (exitCode !== 0 ? r.stderr.toString("utf8") : "");
-    const head2 = "exit " + exitCode + " \xB7 " + bytes(combined) + " B";
-    const db = await openDb(project);
+    const head2 = "exit " + exitCode + " \xB7 " + bytes2(combined) + " B";
+    const db = await openDb(project, { inCall: true });
     let text;
     try {
       const { sourceId } = indexText(db, project, sessionId, sourceLabel(command), combined, "text");
       const more = moreLine2(dirname4(argv[1] ?? ""), sourceId, description);
-      const picked = selectChunks(db, sourceId, description, OUTPUT_CAP - bytes(head2) - bytes(more) - 2);
+      const picked = selectChunks(db, sourceId, description, OUTPUT_CAP - bytes2(head2) - bytes2(more) - 2);
       text = head2 + "\n" + picked.text + (picked.more === null ? "" : "\n" + more);
     } finally {
       closeDb(db);
@@ -7004,14 +7252,18 @@ async function searchWrapperMain(argv, _env) {
   const id = raw.startsWith(SOURCE_ID_PREFIX) ? parseSourceHandle(raw) ?? -1 : Number(raw);
   const terms = argv[3] ?? "";
   const dir = argv[4] ?? "";
-  if (raw === "" || !Number.isSafeInteger(id) || id < 0) {
+  const offset = Number(argv[5] ?? "0");
+  if (raw === "" || !Number.isSafeInteger(id) || id < 0 || !Number.isSafeInteger(offset) || offset < 0) {
     return exit(RUN_FAIL_EXIT, "", SEARCH_USAGE_LINE + "\n");
   }
   try {
-    const db = await openDb(projectOf(argv, dir !== "" ? dir : process.cwd()));
+    const projectDir = dir !== "" ? dir : process.cwd();
+    const db = await openDb(projectOf(argv, projectDir), { inCall: true });
     let text;
     try {
-      text = selectChunks(db, id, terms, OUTPUT_CAP).text;
+      const searchPath = join7(dirname4(argv[1] ?? ""), SEARCH_WRAPPER_FILE);
+      const ordered = terms.trim() === "" ? orderedPage(db, id, offset, (end) => "More: " + SEARCH_TWIN_CALL(searchPath, sourceHandle(id), "", projectDir) + " " + end) : null;
+      text = ordered ?? selectChunks(db, id, terms, OUTPUT_CAP).text;
     } finally {
       closeDb(db);
     }
@@ -7020,6 +7272,21 @@ async function searchWrapperMain(argv, _env) {
     if (err instanceof CtxError) return exit(RUN_FAIL_EXIT, "", err.toLine() + "\n");
     throw err;
   }
+}
+function orderedPage(db, id, offset, moreOf) {
+  const row = db.raw.prepare("SELECT session_id, label FROM sources WHERE id = ?").get(id);
+  if (row === void 0) return null;
+  const buf = Buffer.from(sourceText(db, id), "utf8");
+  const total = buf.length;
+  if (total === 0) return null;
+  const name = isLongLabel(row.label) ? shownLabel(row.label, id) : JSON.stringify(row.label);
+  const start = pageStart(buf, offset);
+  if (start >= total) return "No more text past offset " + start + " in source " + name + " (" + total + " B).";
+  const headOf = (end2) => "Source " + name + " in order, bytes " + start + "-" + end2 + " of " + total + ":";
+  const end = pageEnd(buf, start, OUTPUT_CAP - 1, bytes2(headOf(total)), bytes2(moreOf(total)));
+  const key = end * 2 >= total ? betKeyOfSource(db, row.session_id, row.label, sourceHandle(id)) : null;
+  if (key !== null && !isLostBet(db, row.session_id, key)) markLostBet(db, row.session_id, key, "ordered-read", sourceHandle(id));
+  return headOf(end) + "\n" + buf.subarray(start, end).toString("utf8") + (end < total ? "\n" + moreOf(end) : "");
 }
 
 // src/entries/run.ts

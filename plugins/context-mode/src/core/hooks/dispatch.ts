@@ -7,8 +7,8 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { AGENT_IDS, type AgentId } from "../contracts/agents.ts";
 import {
   COMPACTED_META_PREFIX, COMPACT_POINTER_LINE, OUTPUT_CAP, COMPACT_STATE_KEY, DECISION_OPTION_KEY, DECISION_SOURCE, DECISION_TOOL, EDIT_PATH_KEYS, EDIT_TOOLS, EXIT_CODE_LINE_PREFIX,
-  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
-  PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
+  OWN_TOOL_PREFIX, MCP_SERVER_TOOL_PREFIX, PLUGIN_CALL_ID_PREFIX, prefixToolNames, MAX_CHUNK_BYTES, REPLACE_CHUNK_BYTES, REPLACE_HANDLE_LINE, REPLACE_READ_LINE, REPLACE_RETURN_BYTES, REPLACE_TRIGGER_BYTES, RANGE_READ_TOOLS, READ_PATH_KEYS, SKILL_LOAD_TOOLS, READ_RANGE_KEYS, SHAPE_RETURN_BYTES, PARSE_ERROR_DENY_LINE, PENDING_COMPACT_FLAG, PENDING_COMPACT_KEY,
+  PENDING_COMPACT_META_PREFIX, POLICY_UNREADABLE_LINE, RECALL_KEY, RECALL_MAX_ROWS, RECALL_SEEN_META_PREFIX, HOOK_TIMEOUT_MS, RECALL_RANK_MARGIN_MS, RECALL_UNIT_CANDIDATES, RECALL_UNITS_SEEN_META_PREFIX, RESUME_HINT, RESUME_HINT_KEY, RUN_WRAPPER_FILE,
   RUN_WRAPPER_AGENT, RUN_WRAPPER_NODE, PERSISTED_FILE_LINE, SEARCH_TWIN_LINE, SEARCH_WRAPPER_FILE, SUBAGENT_HANDLE_LINE, ECHO_MAX_BYTES, SHELL_TOOL, SOURCE_LABEL_MAX_CHARS, SUBAGENT_SOURCE_PREFIX, SYNC_INDEX_MAX_BYTES, TOOL_PREFIX_SLOT,
   USER_DENY_REASON_PREFIX,
   SUBAGENT_NO_TYPE, SUBAGENT_RUN_DENY, WORKSPACE_FOLDER_FLAG, PROJECTS_DIR_NAME, CLAUDE_TOOL_RESULTS_DIR_NAME, PERSISTED_OUTPUT_MAX_BYTES,
@@ -18,9 +18,11 @@ import type {
 } from "../contracts/types.ts";
 import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
 import { decide } from "../policy/decide.ts";
+import { substitutions } from "../policy/lexer.ts";
+import { parseShell } from "../policy/parse.ts";
 import { isOwnFile } from "../policy/own-file.ts";
-import { isSubagentCall, pickSubagentCase, toolSetForAgentType, type ToolSetSources } from "../policy/subagent.ts";
-import { readUserDeny } from "../policy/user-deny.ts";
+import { isScriptCall, isSubagentCall, pickSubagentCase, toolSetForAgentType, type ToolSetSources } from "../policy/subagent.ts";
+import { readUserRules } from "../policy/user-deny.ts";
 import { resolveProject } from "../project/resolve.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { isInside } from "../project/contain.ts";
@@ -40,7 +42,7 @@ import { askedWords } from "./handle-query.ts";
 import { answerDecisions, askOptionLabels, optionEchoDecision, type DecisionPart } from "./decision.ts";
 import { shouldHint } from "./throttle.ts";
 import { CtxError } from "../contracts/errors.ts";
-import { allowOutput, failureOutput, fault, logHookError, nodeTooOld } from "./fallback.ts";
+import { allowOutput, errorLabel, failureOutput, fault, logHookError, nodeTooOld, reportDetached } from "./fallback.ts";
 
 export { failureOutput, logHookError } from "./fallback.ts"; // D-HNE-GUARD-1: the entry's last-resort catch
 export { readStdin, writeOut } from "./io.ts"; // D-M7-HP-1: entry I/O without process.stdin/stdout streams
@@ -69,13 +71,20 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
   }
   const row = getAdapter(agent);
   // D-HNE-GUARD-1: every failure below ends in failureOutput (exit 0, this host's shape, tool table only) and a log line.
+  const lineOf = (stage: string, err: unknown, line?: string): string => line ?? "hooks: " + stage + " failed: " + message(err) + "\n";
   const report = (stage: string, err: unknown, line?: string): void => {
     logHookError(env, agent, stage, err);
-    process.stderr.write(line ?? "hooks: " + stage + " failed: " + message(err) + "\n");
+    process.stderr.write(lineOf(stage, err, line));
   };
+  // D-1477-INPROC-STDERR-1 (#1477): an in-process host (Pi, OMP, OpenCode) owns this process's stderr, its TUI. There the
+  // line rides back on HookOutput.stderr with its label, and the entry shows it through the host's own channel.
   const fail = (stage: string, err: unknown, line?: string): HookOutput => {
-    report(stage, err, line);
-    return failureOutput(agent, raw, err);
+    if (row.installMode !== "in-process") {
+      report(stage, err, line);
+      return failureOutput(agent, raw, err);
+    }
+    logHookError(env, agent, stage, err);
+    return { ...failureOutput(agent, raw, err), stderr: lineOf(stage, err, line).trimEnd(), label: errorLabel(err) };
   };
   // D-1448-BUN-NODE-1 (#1448): under Bun, process.version is Bun's node-compat string, not a Node. The in-process host
   // runs on Bun itself, so the Node floor applies to the PATH node (doctor D2), never to this string.
@@ -259,8 +268,13 @@ async function recall(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectC
   // r3-ledger: one ranked query over this session's line units, by the current prompt only (D-1330-RECALL-PROMPT-1).
   const unitsKey = RECALL_UNITS_SEEN_META_PREFIX + ev.sessionId;
   const seenUnits = readSeen(project, db, unitsKey).filter((k): k is string => typeof k === "string");
-  const units = queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source);
+  // D-1504-RECALL-ROOM-1 (#1504): rows first; the unit ranking runs only when the bytes left can hold a unit line, and
+  // stops at a deadline inside the host's hook limit, so the rows always go out. RECALL_RANK_MARGIN_MS keeps the time
+  // before this call (process start, store open) and after the ranking (pick, reply) inside HOOK_TIMEOUT_MS.
+  const deadline = performance.now() + HOOK_TIMEOUT_MS - RECALL_RANK_MARGIN_MS;
   const rows = readRecallRows(db, ev.sessionId, project.worktree, RECALL_MAX_ROWS, boundary.seq);
+  const units = (room: number) =>
+    queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source, { room, deadline });
   const picked = pickRecall(rows, prompt, new Set(seen), units, new Set(seenUnits));
   if (picked.text === "") return ALLOW;
   // D-1401-SEEN-SPOOL-1 (#1401): the prompt path takes no write lock. The sent-once lists are written detached, like
@@ -306,7 +320,7 @@ function echoDetached(ev: CanonicalHookEvent, project: ProjectContext, prompt: s
       if (part !== null) writeDecisions(db, ev, project, [part]);
     })
     .catch((err: unknown) => {
-      process.stderr.write("hooks: decision write failed: " + message(err) + "\n");
+      reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message(err) + "\n");
     });
 }
 
@@ -338,7 +352,7 @@ function askDetached(ev: CanonicalHookEvent, project: ProjectContext, tool: Tool
       metaSet(db, optionsKey(ev.sessionId), JSON.stringify({ seq: last.seq, labels }));
     })
     .catch((err: unknown) => {
-      process.stderr.write("hooks: decision write failed: " + message(err) + "\n");
+      reportDetached(ev.agent, "decision", err, "hooks: decision write failed: " + message(err) + "\n");
     });
 }
 
@@ -352,8 +366,9 @@ function toolSetSources(ev: CanonicalHookEvent, project: ProjectContext, env: No
 // ---------- §4.5 PreToolUse ----------
 
 async function preToolUse(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext, env: NodeJS.ProcessEnv): Promise<Decision> {
-  const userDeny = readUserDeny(project.worktree, ev.agent);
-  const decision0 = decide(ev, row, userDeny, project);
+  const rules = readUserRules(project.worktree, ev.agent, env);
+  const userDeny = rules === null ? null : rules.deny;
+  const decision0 = decide(ev, row, userDeny, project, rules === null ? [] : rules.ask);
   let decision = decision0;
   if (decision0.kind === "deny" && isSubagentCall(ev) && !isUserPolicyDeny(decision0.reason, row)) {
     // Case A keeps decision0 (D-M3-H2-4); case B names the run.mjs wrapper for a shell call.
@@ -506,6 +521,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   }
   if (result.bytes <= REPLACE_TRIGGER_BYTES) return ALLOW; // D-M7-SV-1
   if (ompSpillRead(ev, tool)) return ALLOW; // D-1444-OMP-SPILL-1 (#1444): omp's own spill file, which omp told the model to read
+  if (result.bytes <= OUTPUT_CAP && twinReadBack(tool)) return ALLOW; // D-1466-TWIN-READ-1 (#1466): the printed search.mjs call
   if (ownRead(ev, tool, env)) return ALLOW; // D-R48-OWN-FILE-1 (#1326): a skill or rule file reaches the model whole
   if (SKILL_LOAD_TOOLS.includes(tool.canonicalName)) return ALLOW; // D-1404-SKILL-LOAD-1 (#1404): a loaded skill joins the prompt whole
   if (result.keep === true) return ALLOW; // D-M2-MCP-1: an MCP result with a non-text block stays as the host made it
@@ -553,7 +569,13 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // whole up to OUTPUT_CAP (one primary-key lookup). Over OUTPUT_CAP it is still replaced (ADR-0008).
   const betOn = betKey(ev, tool);
   if (result.bytes <= OUTPUT_CAP && betOn !== "" && isLostBet(db, ev.sessionId, betOn)) return ALLOW;
-  const op: SpoolOp = { t: "src", id: null, src: sourceRowOf(project, ev.sessionId, label), text, max: REPLACE_CHUNK_BYTES, units: true };
+  // D-1402-PLUGIN-CALL-1, D-1471-SCRIPT-CALL-1: a call that returns to a plugin mod or a script, not to the model.
+  const toCaller = pluginMcpCall(tool) || isScriptCall(ev);
+  // D-0027-LOSTBET-1 case b, D-1507-READ-BACK-1 (#1507): a full Read to the model notes the bet on its file in the
+  // source row's own write transaction, under this source's handle, so a later ranged Read of the file (case b) and an
+  // in-order read-back of this source (case a) both find the file key. No extra commit.
+  const bet = !toCaller && RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" ? { bet: betOn } : {};
+  const op: SpoolOp = { t: "src", id: null, src: { ...sourceRowOf(project, ev.sessionId, label), ...bet }, text, max: REPLACE_CHUNK_BYTES, units: true };
   let sourceId: number | null;
   if (result.bytes <= SYNC_INDEX_MAX_BYTES) {
     sourceId = writeOrSpool(project, db, op, chunks); // r3-ledger: chunks and line units
@@ -563,10 +585,12 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   }
   // D-1402-PLUGIN-CALL-1 (#1402): a plugin mod's MCP call (host id prefix toolu_plugin_) returns to the mod, not to the
   // model, so the mod gets the output whole (it may JSON.parse it). The text is indexed above; model calls stay replaced.
-  if (pluginMcpCall(tool)) return ALLOW;
+  // D-1471-SCRIPT-CALL-1 (#1471): a Code Mode script call (repl_, toolu_cc_) of any tool returns to the script the same way.
+  if (toCaller) return ALLOW;
   const handle = sourceId === null ? label : sourceHandle(sourceId);
-  // D-0027-LOSTBET-1 case b: note the bet on a full Read of this file, so a later ranged Read of it marks a lost bet.
-  if (RANGE_READ_TOOLS.includes(tool.canonicalName) && betOn !== "" && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
+  // D-0027-LOSTBET-1 case b: a spooled source (no id yet) notes the bet now, so a ranged Read before the spool drains
+  // still marks a lost bet; the drained source row writes its handle over it (D-1507-READ-BACK-1).
+  if (sourceId === null && "bet" in bet && !hasBet(db, ev.sessionId, betOn)) noteBet(db, ev.sessionId, betOn, handle);
   // D-M7-SV-5: rank by the intent and the session's last user prompt (any word), so a bare cat still
   // returns the line the user asked for. The more line keeps the intent. No prompt -> intent alone.
   const prompt = await lastPrompt(project, ev.sessionId);
@@ -578,15 +602,21 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   // label); the selection gets that budget minus the handle line, so the selection plus the handle line never grows.
   // D-CC-POINTER-2: on claude-code the search.mjs twin comes on top of that bound (two absolute paths, about 120-250 B).
   // D-HA-GEMINI-HINT-1: a second query of the prompt words the output holds, so the call returns the asked line.
-  const handleLine = caller.ctx
-    ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, askedWords(intent, prompt, text))
-    : SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read);
-  const budget = replaceBudget(handleLine, moreLine(intent, label));
+  // D-1480-STUB-READ-1 (#1480): a whole Read names the ordered read as its one call, and its twin reads in order too.
+  const wholeRead = RANGE_READ_TOOLS.includes(tool.canonicalName);
+  const asked = caller.ctx ? askedWords(intent, prompt, text) : "";
+  const handleLine = !caller.ctx ? SUBAGENT_HANDLE_LINE(handle, result.bytes, caller.read)
+    : wholeRead ? REPLACE_READ_LINE(handle, result.bytes, row.toolNamePrefix, asked)
+    : REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, asked);
+  // D-1480-STUB-READ-1: a whole Read keeps the selection budget of the path-query line, so the shown lines stay the same
+  // and the stub changes by the line only.
+  const budgetLine = caller.ctx && wholeRead ? REPLACE_HANDLE_LINE(intent, handle, result.bytes, row.toolNamePrefix, asked) : handleLine;
+  const budget = replaceBudget(budgetLine, moreLine(intent, label));
   // D-CC-POINTER-2 (#1358): on the claude-code row a caller with a shell also gets the MCP-free search.mjs call,
   // which works when the MCP server is not connected. It sits after the budget: the selection is unchanged.
   // D-CC-POINTER-6 (#1406): a file the host persisted and this hook read is named after the budget too, for a caller with Read.
   // The search.mjs twin takes a source id; a spooled source (no id yet) keeps the ctx_search line alone.
-  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, intent, project) : "")
+  const pointer = handleLine + (caller.shell && ev.agent === RUN_WRAPPER_AGENT && sourceId !== null ? searchTwin(handle, wholeRead ? "" : intent, project) : "")
     + (persistedFile !== undefined && canRead ? PERSISTED_FILE_LINE(persistedFile) : "");
   const digest = shapeDigest(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
   if (digest !== null) return { kind: "replace", output: replaceOutput(digest, pointer) };
@@ -627,6 +657,17 @@ async function rangedAfterBet(ev: CanonicalHookEvent, row: AdapterRow, project: 
 // D-1402-PLUGIN-CALL-1: MCP tools only. An Agent call a plugin serves for the model may carry the same id prefix.
 function pluginMcpCall(tool: ToolCall): boolean {
   return tool.callId !== undefined && tool.callId.startsWith(PLUGIN_CALL_ID_PREFIX) && tool.name.startsWith(MCP_SERVER_TOOL_PREFIX);
+}
+
+// D-1466-TWIN-READ-1 (#1466, D-CC-POINTER-2): a shell call of the search.mjs this hook prints (next to hook.mjs) as one
+// simple command with no substitution. Its reply is a read-back the agent asked for, as a ctx_search reply is, so it
+// reaches the agent whole up to OUTPUT_CAP. Any other command costs one startsWith; a search.mjs elsewhere stays replaced.
+function twinReadBack(tool: ToolCall): boolean {
+  const command = str(tool.input.command);
+  if (tool.canonicalName !== SHELL_TOOL || !command.startsWith(RUN_WRAPPER_NODE + " ")) return false;
+  const parsed = parseShell(command);
+  if (!parsed.ok || parsed.commands.length !== 1 || parsed.commands[0].redirectsToFile) return false;
+  return parsed.commands[0].args[0] === join(dirname(process.argv[1] ?? ""), SEARCH_WRAPPER_FILE) && substitutions(command).length === 0;
 }
 
 // search.mjs sits next to hook.mjs (D-M3-arch-3, as caseB's run.mjs). A long intent is not echoed (D-NO-LOSSY-CUT-2).

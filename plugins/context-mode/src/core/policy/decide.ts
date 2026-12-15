@@ -8,19 +8,19 @@ import { resolve } from "node:path";
 import {
   BUILD_COMMANDS, CURL_COMMANDS, CURL_DUMP_HEADER_FLAG, CURL_SILENT_FLAGS, CURL_VERBOSE_FLAGS,
   DENY_EXEC_TOOL, DENY_INTENT_DEFAULT, DENY_PREFIX, DENY_RUN_HERE_LINE, DENY_TOOL_LABEL, DENY_WEBFETCH_JOIN,
-  DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
+  DENY_WEBFETCH_TOOLS, DENY_WHAT, DENY_WHAT_SUFFIX, DUMP_BYTE_FLAGS, DUMP_COUNT_COMMANDS, DUMP_COUNT_FLAGS, FETCH_CALL, FETCH_QUOTES,
   HTTP_SCHEME, INLINE_HTTP_CALLS, JQ_COMMAND, JQ_WHITELIST, NEVER_DENY_HOSTS,
   OUTPUT_CAP, PARSE_ERROR_DENY_LINE, prefixToolNames, POLICY_UNREADABLE_LINE, POLICY_UNREADABLE_WARNING,
   READ_PATH_KEYS, READ_PATH_LIST_KEY, REQUIRE_SECURITY_ENV, SED_COMMAND, SED_QUIET_FLAGS, SHELL_DUMP_COMMANDS, SHELL_FAMILY,
-  USER_DENY_REASON_PREFIX,
+  USER_ASK_REASON_PREFIX, USER_DENY_REASON_PREFIX,
 } from "../contracts/constants.ts";
 import type { AdapterRow, CanonicalHookEvent, Decision, DenyKind, SimpleCommand, ProjectContext } from "../contracts/types.ts";
 import { dumpRunsThenReplaces, hasReplace } from "../../adapters/table.ts";
 import { parseShell } from "./parse.ts";
 import { psDumpFiles } from "./powershell.ts";
-import { isSubagentCall } from "./subagent.ts";
+import { isScriptCall, isSubagentCall } from "./subagent.ts";
 import { unwrap } from "./unwrap.ts";
-import { denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
+import { codeTextHit, denyPatternFromAny, matchesAnyDenyPattern } from "./user-deny.ts";
 import { READ_DENY_MESSAGE, READ_DENY_RANGE_MESSAGE } from "./read-deny.ts";
 import { isOwnFile } from "./own-file.ts";
 import { isInsideAny } from "../project/contain.ts";
@@ -43,6 +43,15 @@ const SED_PRINT = "p";
 const SED_SCRIPT_FLAGS: readonly string[] = ["-e", "--expression"];
 const EXE_SUFFIX = ".exe";
 const COMMAND_STARTS = ";&|(`\n\r"; // a command can start after these (parse-error "could match", D-M3-E4-8)
+// D-1470-CODE-TEXT-1: interpreters whose flag takes inline code as the next word (`python3 -c CODE`, `node -e CODE`).
+// Names, not tunable values. A name that starts with "python" (python3.12) uses the python flags.
+const PYTHON = "python";
+const NODE_EVAL: readonly string[] = ["-e", "--eval", "-p", "--print"];
+const PS_COMMAND: readonly string[] = ["-c", "-C", "-command", "-Command"];
+const INLINE_CODE_FLAGS: ReadonlyMap<string, readonly string[]> = new Map([
+  [PYTHON, ["-c"]], ["py", ["-c"]], ["node", NODE_EVAL], ["bun", NODE_EVAL],
+  ["ruby", ["-e"]], ["perl", ["-e", "-E"]], ["php", ["-r"]], ["pwsh", PS_COMMAND], ["powershell", PS_COMMAND],
+]);
 
 const ALLOW: Decision = Object.freeze({ kind: "allow" }) as Decision;
 const deny = (reason: string): Decision => ({ kind: "deny", reason });
@@ -56,7 +65,7 @@ const has = (list: readonly string[], v: string): boolean => list.includes(v);
 export type DenyRoot = string | Pick<ProjectContext, "worktree" | "containmentRoot">;
 
 /** `root`: the project of this call (D-R48-DENY-ROUTE-1); defaults to ev.cwd. */
-export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd): Decision {
+export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string[] | null, root: DenyRoot = ev.cwd, userAsk: string[] = []): Decision {
   const tool = ev.tool;
   if (tool === undefined) return ALLOW; // a PreToolUse with no tool is a dispatch bug (§6.1 input)
   const canonical = tool.canonicalName;
@@ -71,6 +80,11 @@ export function decide(ev: CanonicalHookEvent, row: AdapterRow, userDeny: string
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
+  // D-1465-CC-ASK-1: ask rules after deny, same matcher; ctx_execute and ctx_batch only (the host asks for its own tools).
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+    const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
+    if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
+  }
 
   if (canonical === WEBFETCH) return webFetch(input, row); // step 4
   if (canonical === BASH) return bash(ev, row, input, rules, root); // steps 5, 6a
@@ -131,8 +145,9 @@ function userDenyHit(canonical: string, input: Record<string, unknown>, cwd: str
     if (byFile !== null) return byFile;
     const code = str(input.code);
     if (code === undefined) return null;
-    // D-1433-DENY-CODE-1: a non-shell language gets the Bash rules on its whole code text (the call text, not an OS sandbox).
-    return isShellLanguage(input.language) ? shellHit(code, rules) : matchesAnyDenyPattern(code, rules);
+    // D-1433-DENY-CODE-1, D-1470-CODE-TEXT-1: a non-shell language gets the Bash rules on its code text, a command at
+    // any word start (the call text, not an OS sandbox).
+    return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
@@ -163,7 +178,22 @@ function shellHit(cmd: string, rules: string[]): string | null {
   const parsed = parseShell(cmd);
   if (!parsed.ok) return couldMatchRule(cmd, rules);
   for (const c of unwrap(parsed.commands)) {
-    const h = segmentHit(c, rules);
+    const h = segmentHit(c, rules) ?? inlineCodeHit(c, rules);
+    if (h !== null) return h;
+  }
+  return null;
+}
+
+/** D-1470-CODE-TEXT-1: inline interpreter code in a ctx_execute shell or ctx_batch command gets the code-text match. */
+function inlineCodeHit(c: SimpleCommand, rules: string[]): string | null {
+  if (rules.length === 0) return null;
+  let name = c.argv0.toLowerCase();
+  if (name.endsWith(EXE_SUFFIX)) name = name.slice(0, name.length - EXE_SUFFIX.length);
+  const flags = INLINE_CODE_FLAGS.get(name.startsWith(PYTHON) ? PYTHON : name);
+  if (flags === undefined) return null;
+  for (let i = 0; i + 1 < c.args.length; i++) {
+    if (!flags.includes(c.args[i])) continue;
+    const h = codeTextHit(c.args[i + 1], rules);
     if (h !== null) return h;
   }
   return null;
@@ -310,7 +340,8 @@ function executeCanOpen(root: DenyRoot, abs: string): boolean {
 }
 
 function read(ev: CanonicalHookEvent, row: AdapterRow, input: Record<string, unknown>, root: DenyRoot): Decision {
-  if (!present(input.offset) && !present(input.limit)) {
+  // D-1471-SCRIPT-CALL-2 (#1418, #1471): a Code Mode script's Read returns to the script, so its size costs no model context.
+  if (!present(input.offset) && !present(input.limit) && !isScriptCall(ev)) {
     for (const p of readPaths(input)) {
       const abs = resolve(ev.cwd, p);
       const size = fileSize(abs);
@@ -359,13 +390,18 @@ function psShellDump(ev: CanonicalHookEvent, cmd: string, row: AdapterRow, root:
 
 const allDigits = (s: string): boolean => s !== "" && [...s].every((ch) => ch >= "0" && ch <= "9");
 
-/** head/tail count bound in any form: -n N, -nN, -cN, --lines=N, --bytes=N, -N. Returns words to skip, or -1. */
-function countFlag(a: string): number {
-  if (has(DUMP_COUNT_FLAGS, a)) return 1;
+/** head/tail count in any form: -n N, -nN, -cN, --lines=N, --bytes=N, -N. Returns the words to skip and whether the count
+ *  bounds the output, or null. #1517 D-1517-BYTE-COUNT-1: a byte count bounds it only as an unsigned integer <= OUTPUT_CAP
+ *  (`head -c 500000`, `tail -c +1`, `head -c -1` print the whole file); a line count bounds it as before. */
+function countFlag(a: string, next: string | undefined): { skip: number; bounded: boolean } | null {
+  const bounds = (flag: string, n: string | undefined): boolean =>
+    !has(DUMP_BYTE_FLAGS, flag) || (n !== undefined && allDigits(n) && Number(n) <= OUTPUT_CAP);
+  if (has(DUMP_COUNT_FLAGS, a)) return { skip: 1, bounded: bounds(a, next) };
   for (const f of DUMP_COUNT_FLAGS) {
-    if (f.startsWith(LONG_OPT) ? a.startsWith(f + OPT_VALUE) : a.startsWith(f)) return 0;
+    const at = f.startsWith(LONG_OPT) ? f + OPT_VALUE : f;
+    if (a.startsWith(at)) return { skip: 0, bounded: bounds(f, a.slice(at.length)) };
   }
-  return a.startsWith(OPT) && allDigits(a.slice(OPT.length)) ? 0 : -1;
+  return a.startsWith(OPT) && allDigits(a.slice(OPT.length)) ? { skip: 0, bounded: true } : null;
 }
 
 /** `sed -n` script: `N,Mp` / `Np` is a range (bounded), `p` prints all, anything else is a search, not a dump. */
@@ -387,8 +423,8 @@ function dumpTarget(name: string, args: readonly string[]): { file: string; boun
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
     if (has(DUMP_COUNT_COMMANDS, name)) {
-      const skip = countFlag(a);
-      if (skip >= 0) { bounded = true; k += skip; continue; }
+      const count = countFlag(a, args[k + 1]);
+      if (count !== null) { bounded = count.bounded; k += count.skip; continue; } // the last count wins, as in head and tail
     }
     if (name === SED_COMMAND && has(SED_QUIET_FLAGS, a)) { quietSed = true; continue; }
     if (name === SED_COMMAND && has(SED_SCRIPT_FLAGS, a)) { script = args[k + 1]; k++; continue; }

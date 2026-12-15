@@ -56,10 +56,24 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // D-1454-CUT-CUE-1 (#1454, ADR-0027 line 83): the line opens with "Cut, N B: " so the caller knows the lines above are
 // a part of an N B output, not all of it. The size moves to the head and " is" and the last "." go, so the line keeps
 // its byte length: the stub size stays the same, byte for byte.
+// D-1474-CALL-VERB-1 (#1474, ADR-0027 FR2 and line 83): small models (pi, local) act on a plain order. "Cut, N B." is
+// its own sentence, "Call" comes right before the call, and the ordered read is a note in brackets after it,
+// ([""] in order): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
+// shorter than the D-1454-CUT-CUE-1 line: the stub size stays the same or gets smaller.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const queries = asked === "" ? [intent] : [intent, asked];
   const source = JSON.stringify(handle);
-  return "Cut, " + bytes + " B: " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}); queries:[\"\"] in order";
+  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + queries.map((q) => JSON.stringify(q)).join(",") + "], source:" + source + "}) ([\"\"] in order)";
+}
+// D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
+// passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
+// file back in order (D-1372-ORDERED-READ-1). The path is not a query: it holds no word of the file, so it ranked
+// nothing, and JSON doubled every Windows backslash. Prompt words the file holds (D-HA-GEMINI-HINT-1) take the query,
+// with the ordered read as the note in brackets (D-1474-CALL-VERB-1). The selection keeps the budget of the path-query
+// line (dispatch), so the shown lines stay the same; the line is shorter than that line once the path is 9 B or more.
+export function REPLACE_READ_LINE(handle: string, bytes: number, prefix = "", asked = ""): string {
+  const call = prefix + "ctx_search({queries:[" + JSON.stringify(asked) + "], source:" + JSON.stringify(handle) + "})";
+  return "Cut, " + bytes + " B, stored whole. Call " + call + (asked === "" ? " (in order)" : " ([\"\"] in order)");
 }
 // D-CC-POINTER-1 (#1342, ADR-0016 line 16): the handle line of a subagent replace in case B or C. It names no ctx
 // tool (the subagent cannot call one). It states the size and the short id; it names Read with offset and limit
@@ -72,7 +86,12 @@ export function SUBAGENT_HANDLE_LINE(handle: string, bytes: number, read: boolea
 // row. search.mjs takes the short id and the project dir, so it works from any cwd and with no MCP server.
 // D-CC-POINTER-5: every word is a POSIX single-quoted word, so the shell runs no $( ), backtick or $VAR in it.
 export function SEARCH_TWIN_LINE(searchPath: string, handle: string, terms: string, projectDir: string): string {
-  return " Or run: node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
+  return " Or run: " + SEARCH_TWIN_CALL(searchPath, handle, terms, projectDir);
+}
+// D-1466-TWIN-READ-1 (#1466): the twin call itself; with terms '' it reads the output in order, and a fifth word is the
+// byte offset of the next page (the search.mjs More: line).
+export function SEARCH_TWIN_CALL(searchPath: string, handle: string, terms: string, projectDir: string): string {
+  return "node " + shellWord(searchPath) + " " + handle + " " + shellWord(terms) + " " + shellWord(projectDir);
 }
 // D-CC-POINTER-6 (#1406): Claude Code kept the whole output in this file (D-M2-SHAPE-2) and the replace drops the host's
 // persistedOutputPath field, so the pointer names the file. A Read with offset and limit passes whole
@@ -140,6 +159,11 @@ export const DB_TIMEOUT_MS = 5000; // ADR-0002, PRD §4
 // D-1401-SPOOL-1 (#1401): a hook process waits at most this long for the write lock, then puts the write in the
 // project spool. The host kills a hook at HOOK_TIMEOUT_MS, so a hook never waits DB_TIMEOUT_MS.
 export const HOOK_BUSY_MS = 250;
+// D-1457-AFTER-REPLY-1 (#1457): the wait after a ctx_* reply before the deferred index step starts, so the PostToolUse hook
+// of the same call writes first; and how many times the step's BEGIN IMMEDIATE waits DB_TIMEOUT_MS on a busy lock before
+// it leaves the step to the next reply.
+export const DEFERRED_STEP_DELAY_MS = 1000;
+export const DEFERRED_STEP_TRIES = 3;
 export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending, one JSON file per waiting write
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
@@ -171,7 +195,7 @@ export const MS_PER_DAY = 86400000; // DEVIATIONS D-M1-3: day-to-ms factor for t
 
 // Store (impl/02 §0; DEVIATIONS D-M1-3: impl/00 names NODE_MIN and INDEX_WRITE_CHUNK cover the rest)
 export const PROJECT_KEY_HEX_LEN = 16; // impl/00 A5: first 16 hex chars of sha256(git common dir realpath)
-export const SCHEMA_VERSION = 9; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1)
+export const SCHEMA_VERSION = 11; // ADR-0002 decision 2: PRAGMA user_version; 2 = cost dedup index (D-M5-arch-2); 3 = chunks title + porter (D-SEARCH-3); 4 = trigram table + vocab (D-SEARCH-4); 5 = line_units (r3-ledger); 6 = path labels with forward slashes (D-PATH-LABEL-1); 7 = per-source line unit rowid span (D-1401-UNITS-SPAN-1); 8 = events.subagent (D-1437-STATS-ROW-1); 9 = events.call_id (D-1440-CC-SUBAGENT-1); 10 = state read index (D-1457-LEAN-READ-2); 11 = recall read index (D-1505-RECALL-READ-1)
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
 export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
 export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
@@ -201,7 +225,7 @@ export const PLAIN_OUTPUT_ENV: Readonly<Record<string, string>> = Object.freeze(
 
 // impl/04 §4, ADR-0016 case B: the run.mjs wrapper and its search.mjs follow-up (DEVIATIONS D-M3-X1-1..5).
 export const RUN_USAGE_LINE = "Usage: run.mjs <base64>"; // §4 step 1
-export const SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir]"; // D-M3-X1-2
+export const SEARCH_USAGE_LINE = "Usage: search.mjs <source-id> <terms> [project-dir] [offset]"; // D-M3-X1-2, D-1466-TWIN-READ-1
 export const RUN_FAIL_EXIT = 1; // §4 steps 1, 4: usage error or deny, the command never runs
 export const RUN_TIMEOUT_EXIT = 124; // §4 step 11, A18: POSIX timeout convention
 export const RUN_LABEL_PREFIX = "run.mjs:"; // §4 step 7 source label, + first line of the command
@@ -230,6 +254,10 @@ export const AGENT_FILE_EXT = ".md";
 export const SYNCED_PLUGINS_DIR_NAME = "synced"; // D-CC-POINTER-3 (#1342): <claude dir>/plugins/synced/<id>/<plugin>/agents
 export const HOST_PLUGINS_DIR_NAME = "plugins"; // ~/.claude/plugins/installed_plugins.json
 export const INSTALLED_PLUGINS_FILE = "installed_plugins.json";
+// #1519 D-1519-CC-MARKET-UNDO-1: `claude plugin marketplace add` keeps a marketplace in settings.json extraKnownMarketplaces
+// and in plugins/known_marketplaces.json (Claude Code 2.1.346); setup reads the user's context-mode one before it runs.
+export const CLAUDE_MARKETPLACES_KEY = "extraKnownMarketplaces";
+export const KNOWN_MARKETPLACES_FILE = "known_marketplaces.json";
 export const PLUGIN_AGENT_SEPARATOR = ":"; // plugin agent type "<plugin>:<agent>"
 export const PLUGIN_KEY_SEPARATOR = "@"; // installed_plugins.json key "<plugin>@<marketplace>"
 // D-DOC-D3-SCOPE-1: Claude Code 2.1.274 writes scope + projectPath per installed_plugins.json entry and counts an
@@ -249,6 +277,9 @@ export const MCP_SERVER_TOOL_PREFIX = "mcp__"; // Claude-shape MCP name; a bare 
 // D-1402-PLUGIN-CALL-1 (#1402): Claude Code gives a plugin mod's $.mcp.call this tool_use_id prefix (2.1.322 d6n/s_r);
 // the result goes back to the mod in a virtual message, never to the model.
 export const PLUGIN_CALL_ID_PREFIX = "toolu_plugin_";
+// D-1471-SCRIPT-CALL-1 (#1471): Claude Code Code Mode gives a tool call made inside a script one of these tool_use_id
+// prefixes (2.1.331 Dmt: startsWith("repl_") || startsWith("toolu_cc_")); the result goes back to the script, never to the model.
+export const SCRIPT_CALL_ID_PREFIXES: readonly string[] = Object.freeze(["repl_", "toolu_cc_"]);
 export const MCP_NAME_JOIN = "__"; // Claude-shape join between server and tool name
 export const GEMINI_MCP_PREFIX = "mcp_"; // generateValidName(): "mcp_" + server + "_" + tool (ADR-0016 Gemini row)
 export const GEMINI_NAME_EXTRA_CHARS = "_-.:"; // kept besides A-Z a-z 0-9; any other char becomes "_"
@@ -299,6 +330,7 @@ export const DENY_EXEC_TOOL = "ctx_execute"; // curl/http/build alternative
 export const DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"] as const);
 
 export const USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern "; // impl/08 §6.1 step 3, v1 text verbatim; + pattern
+export const USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule "; // D-1465-CC-ASK-1; + pattern
 export const POLICY_UNREADABLE_LINE = "context-mode: your deny rules could not be read. Fix: run ctx_doctor."; // DECISIONS-r9 E2
 export const PARSE_ERROR_DENY_LINE = "context-mode: could not parse this command; it may be blocked by your own rules. Run it through ctx_execute instead."; // impl/08 §6.1 step 5b, Q4
 
@@ -372,6 +404,8 @@ export const INLINE_HTTP_CALLS = Object.freeze(["requests.get(", "requests.post(
 export const SHELL_DUMP_COMMANDS = Object.freeze(["cat", "head", "tail", "sed", "less", "jq", "bat", "more"] as const);
 export const DUMP_COUNT_COMMANDS = Object.freeze(["head", "tail"] as const); // bound by a count flag
 export const DUMP_COUNT_FLAGS = Object.freeze(["-n", "-c", "--lines", "--bytes"] as const); // also "-n20", "--lines=20", "-20"
+// #1517 D-1517-BYTE-COUNT-1: a byte count bounds a dump only as an unsigned integer <= OUTPUT_CAP (as headBounded for a pipe sink).
+export const DUMP_BYTE_FLAGS = Object.freeze(["-c", "--bytes"] as const);
 export const SED_COMMAND = "sed";
 export const SED_QUIET_FLAGS = Object.freeze(["-n", "--quiet", "--silent"] as const); // "sed -n" only
 export const JQ_COMMAND = "jq"; // a dump only with the identity filter (D-M3-E4-7)
@@ -434,6 +468,7 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 // count, so a long prompt costs the same as a 64-word one (aron-intframe: prompt only 1 ms, 31/40 found).
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
+export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from recall's start
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -625,6 +660,9 @@ export const D5_CODEX_UNTRUSTED_DETAIL = "Codex hooks not trusted"; // DECISIONS
 export function D5_NO_FIXTURE_DETAIL(agent: string): string { return `no recorded fixture for ${agent}`; } // D-M5-arch-4
 export const D5B_DETAIL = "both Claude Code hooks and VS Code chat.useClaudeHooks are active for this repo";
 export const D5B_FIX = "disable chat.useClaudeHooks or the Claude Code hooks block";
+// D-1494-OC119-BARE-NATIVE-1: OpenCode loads every plugin list entry; the native entry and our package dir load the hooks twice.
+export function D5B_OPENCODE_DETAIL(file: string, entry: string): string { return `OpenCode loads context-mode twice: the native plugin entry and ${entry} in ${file}, so every hook fires twice`; }
+export const D5B_OPENCODE_FIX = "run: context-mode setup (it keeps the native entry and drops the package dir entry)";
 export const VSCODE_CLAUDE_HOOKS_SETTING = "chat.useClaudeHooks"; // D5b
 export const VSCODE_SETTINGS_FILE = "settings.json"; // <repo>/.vscode/settings.json (D5b)
 export const D6_UNKNOWN_DETAIL = "no clientInfo or protocolVersion on the request"; // UNKNOWN, never FAIL
@@ -634,6 +672,9 @@ export const D7_FIX = "restart the agent in the correct directory";
 export function D7_NO_PROJECT_DETAIL(kind: string): string { return `Project source ${kind} is missing`; } // D-1410-DOCTOR-NO-PROJECT-1
 export const DOCTOR_NEEDS_PROJECT_DETAIL = "runs once the project resolves; D7 names the project source"; // D-1410-DOCTOR-NO-PROJECT-1
 export function D8_STALE_SCHEMA_DETAIL(got: number, want: number): string { return `stale schema (v${got}, expected v${want})`; }
+// D-1457-AFTER-REPLY-1 (#1457): only steps that index the existing rows are pending (v9 or v10 below v11). Every read works on that
+// version, and the server (or the in-process journal) runs the step after its next ctx_* reply, so D8 is PASS with this line.
+export function D8_INDEX_PENDING_DETAIL(got: number, want: number): string { return `index build pending (v${got}; built as v${want} after the next ctx_* reply)`; }
 // D-1425-D8-NEWER-1 (#1425): user_version above SCHEMA_VERSION means a newer context-mode wrote the db and this copy is
 // the older one (e.g. an npm global install next to the Codex plugin). The store never downgrades (impl/02 §184), so
 // D8 names this copy; its own update or remove brings both copies to one version. The db stays as it is.
@@ -666,6 +707,7 @@ export const D8_ORPHAN_HEALED_FIX = "run ctx_doctor again; D8 then reads PASS";
 export function D8_ORPHAN_MOVE_FAILED(detail: string, cause: string): string { return `${detail}; moving them aside failed: ${cause}`; }
 // D-ORPHAN-WAL-1: ctx_doctor keeps its report when its own journal row cannot be written; this one line says so.
 export const DOCTOR_TOOL_NAME = "ctx_doctor"; // the one tool whose reply survives a failed journal write
+export const UPGRADE_TOOL_NAME = "ctx_upgrade"; // with ctx_doctor, an in-process call whose row open runs every step (D-1457-INPROC-DEFER-4)
 export function JOURNAL_SKIPPED_LINE(cause: string): string { return `Journal row for this call skipped: ${cause}`; }
 export function D9_INDEX_DETAIL(sources: number, chunks: number): string { return `${sources} sources, ${chunks} chunks indexed`; }
 
@@ -854,6 +896,16 @@ export function D10_DETAIL(mode: string): string { return `enforcement mode: ${m
 export function D10_PERMISSION_DETAIL(mode: string): string { return `enforcement mode: ${mode}; OpenCode permission rules apply to ctx_* tools`; }
 export const D10_PERMISSION_MISSING_DETAIL = "this OpenCode build gives plugins no permission check (ctx.permission.assert), so ctx_* tools cannot follow OpenCode permission rules";
 export const D10_PERMISSION_FIX = "opencode upgrade";
+// D-1470-SETTINGS-SKIP-1 (#1470): Claude Code settings files whose permission rules the hook skips; the files that parse apply.
+export function D10_RULES_SKIPPED_DETAIL(mode: string, files: readonly string[], othersApply: boolean): string {
+  const which = files.join(", ");
+  return othersApply
+    ? `enforcement mode: ${mode}; your permission rules apply from the other Claude Code settings files; the rules in ${which} apply once it is valid settings JSON`
+    : `enforcement mode: ${mode}; your permission rules apply once ${which} is valid settings JSON`;
+}
+export function D10_RULES_SKIPPED_FIX(files: readonly string[]): string {
+  return `make ${files.join(", ")} valid JSON, with permissions.deny and permissions.ask as lists of strings`;
+}
 // D-1331-OC-PERM-1: the action names the OpenCode built-in tools assert (2.x: core chunks shell/read/webfetch tools; 1.x: "bash").
 export const OC_SHELL_ACTION = "shell";
 export const OC_LEGACY_SHELL_ACTION = "bash";
@@ -897,6 +949,9 @@ export const UPGRADE_HOST_COMMAND: Readonly<Record<AgentId, string>> = Object.fr
   kiro: "npm i -g context-mode && context-mode setup --agents kiro",
   zcode: "npm i -g context-mode && context-mode setup --agents zcode",
 });
+// D-1482-OC1-UPDATE-1 (#1482): OpenCode 1.19 (opencode-ai 1.19.6) updates a plugin with `plugin <module> --global --force`;
+// its `plugin update` installs the npm package `update`. The 1.19 loader calls `server`, so the entry knows the line.
+export const OPENCODE1_UPDATE_COMMAND = "opencode plugin context-mode --global --force";
 // Old install forms, kept so uninstall and doctor still find and remove them (ADR-0011 Pi and OpenCode rows).
 export const PI_GIT_PACKAGE = "git:github.com/mksglu/context-mode@release"; // old Pi git entry (uninstall removes it)
 export const OPENCODE_GIT_SPEC = "git+https://github.com/mksglu/context-mode.git#release"; // old OpenCode git entry (uninstall removes it)
@@ -921,6 +976,8 @@ export const V1_STATUSLINE_COMMAND = "context-mode statusline"; // report only, 
 export const V1_PI_PACKAGE = "npm:context-mode";
 // D-R38-PI-D4-1: Pi's managed npm dir <agentDir>/npm/node_modules/<name> (package-manager.js getManagedNpmInstallPath).
 export const PI_NPM_DIR = "npm";
+// #1506 D-1506-PI-NPM-UPDATE-1: pi's own update for that one npm package. Setup runs it on a 1.x npm dir; doctor names it.
+export const PI_NPM_UPDATE_ARGS: readonly string[] = Object.freeze(["update", V1_PI_PACKAGE]);
 export const PI_NODE_MODULES_DIR = "node_modules";
 export const PI_PACKAGE_JSON_FILE = "package.json";
 export const PI_LIST_COMMAND = "pi list"; // D-R38-PI-CMD-1: Pi's own command that lists installed packages
@@ -940,6 +997,10 @@ export const REPLACE_TRIGGER_RETIRED_INFO = (where: string): string =>
   `${REPLACE_TRIGGER_ENV} in ${where} is no longer read: context-mode stores every tool output over ${REPLACE_TRIGGER_BYTES} B whole and ctx_search reads it back. You can remove that line from ${where}.`;
 export const PI_CURRENT_MAJOR = 2; // an installed context-mode at this major or later is the current Pi package
 export const V1_OPENCODE_PLUGIN_SPEC = "context-mode"; // bare npm spec in .plugin[]
+// D-1494-OC119-BARE-NATIVE-1: OpenCode 1.19 loads the bare entry as context-mode@latest from its package cache,
+// <cache>/packages/context-mode@latest/node_modules/context-mode, and keeps what that cache holds.
+export const OPENCODE_CACHE_PACKAGES_DIR = "packages";
+export const OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"] as const); // xdg-basedir: $XDG_CACHE_HOME, else <home>/.cache
 export const V1_TMP_PREFIX = "context-mode-"; // <os tmp>/context-mode-*
 export const V1_TOML_SECTION_ROOT = "mcp_servers"; // codex config.toml: v1 wrote [mcp_servers.context-mode] and its .tools.* tables (D-DOC-RT-1)
 export const V1_HOOKS_DIR_NAME = "hooks";
@@ -957,6 +1018,7 @@ export const OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR"; // D-WIN-OPENCODE-
 export const APPDATA_ENV = "APPDATA"; // D-WIN-VSCODE-MCP-1: Windows roaming app data; VS Code keeps its user dir under it
 export const VSCODE_USER_DIR_SEGMENTS = Object.freeze(["Code", "User"] as const); // D-WIN-VSCODE-MCP-1: <app data>/Code/User/{mcp.json,settings.json}
 export const XDG_CONFIG_HOME_ENV = "XDG_CONFIG_HOME"; // D-WIN-OPENCODE-DIR-1: OpenCode takes its global dir from xdg-basedir: $XDG_CONFIG_HOME/opencode, else ~/.config/opencode
+export const XDG_CACHE_HOME_ENV = "XDG_CACHE_HOME"; // D-1494-OC119-BARE-NATIVE-1: OpenCode keeps its package cache in $XDG_CACHE_HOME/opencode, else ~/.cache/opencode
 export const XDG_DATA_HOME_ENV = "XDG_DATA_HOME"; // #1415 D-OMP-STORE-PATH-1: OMP keeps its plugin store in $XDG_DATA_HOME/omp/plugins once $XDG_DATA_HOME/omp exists (linux, darwin)
 export const PI_CONFIG_DIR_ENV = "PI_CONFIG_DIR"; // #1415 D-OMP-STORE-PATH-1: OMP config root <home>/<it>, default <home>/.omp; a path only, never the agent id
 export const OMP_APP_DIR = "omp"; // #1415 D-OMP-STORE-PATH-1: OMP APP_NAME, the dir under $XDG_DATA_HOME
@@ -1113,6 +1175,8 @@ export function DOCTOR_DOCS_LINK(check: string): string {
   return `${DOCTOR_DOCS_URL}?utm_source=ctx_doctor&utm_medium=doctor&utm_content=${check}#${DOCTOR_DOCS_ANCHOR}`;
 }
 export const DOCTOR_DOCS_LABEL = "Docs: ";
+/** D-R133-OC-JSONC-1 (#1497): the plugin entry sits in opencode.json while the opencode.jsonc beside it sets the "plugin" list OpenCode loads. */
+export function D3_OPENCODE_JSONC_DETAIL(jsonc: string, json: string): string { return `OpenCode loads the "plugin" list of ${jsonc}, and the context-mode entry is in ${json}; setup moves it into ${jsonc}`; }
 export function D3_NO_SETUP_FIX(agent: string): string { return `context-mode setup --agents ${agent}`; } // MCP entry and hooks both absent
 export function D5_FIXTURE_FILE_ABSENT(file: string): string { return `hook fixture ${file} is absent: the round trip needs it`; }
 export function D5_FIXTURE_PARSE(file: string, cause: string): string { return `the hook fixture file ${file} failed to parse: ${cause}`; }
