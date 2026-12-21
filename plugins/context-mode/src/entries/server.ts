@@ -6,22 +6,24 @@ import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:f
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_CAPABILITIES_META_KEY, McpServer, inputRequired, inputResponse, type ServerContext, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
-import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
+import { getAdapter } from "../adapters/table.ts";
 import { AGENT_IDS, type AgentId } from "../core/contracts/agents.ts";
 import {
-  HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
-  UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
+  HOST_PID_ENV, HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
+  UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, JOURNAL_REPLY_WAIT_MS, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
 import { ownCallRow } from "../core/journal/append.ts";
 import { journalWriter } from "../core/journal/writer.ts";
-import { installExitGuard } from "../core/lifecycle/exit.ts";
+import { installExitGuard, requestDrain, type RequestDrain } from "../core/lifecycle/exit.ts";
 import { resolveConfigDir } from "../core/project/config-dir.ts";
 import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { retentionPlan, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
+import { readHostSession } from "../core/store/host-session.ts";
 import { buildAfterReply, markRetention, settled } from "../core/store/deferred.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
@@ -91,16 +93,35 @@ function metaNumber(meta: Record<string, unknown> | undefined, key: string): num
 // D-CR2-SID-1: _meta.sessionId, else the host's own _meta session key (D-1411-ZCODE-SID-1: zcode session_id), else the
 // session id the host put in the server env (the id its hooks journal under, so scope:"session" finds hook-indexed rows),
 // else the process-local mcp:<serverId>.
-export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string): string {
+// D-1531-CC-RESUME-SID-1: before the env value, the session the host process that spawned this server named in its latest
+// SessionStart (`fromHostPid`, read only when no _meta key names one): after `claude --continue` or /clear the env value is
+// a session the hooks never journal under.
+export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string,
+  fromHostPid?: () => string | undefined): string {
   const fromMeta = metaString(meta, "sessionId");
   if (fromMeta !== undefined) return fromMeta;
   const metaKey = agent === undefined ? undefined : HOST_SESSION_META[agent];
   const fromHostMeta = metaKey === undefined ? undefined : metaString(meta, metaKey);
   if (fromHostMeta !== undefined) return fromHostMeta;
+  const fromRecord = fromHostPid?.();
+  if (fromRecord !== undefined) return fromRecord;
   const key = agent === undefined ? undefined : HOST_SESSION_ENV[agent];
   const fromHost = key === undefined ? undefined : env[key];
   if (typeof fromHost === "string" && fromHost !== "") return fromHost;
   return RUN_SESSION_PREFIX + serverId;
+}
+
+// D-1531-CC-RESUME-SID-1: the record of this server's parent process (the host), written by its SessionStart hook after this
+// process started. No project (the handler reports that itself) or no record: undefined, and the env value applies.
+function hostPidSession(agent: AgentId | undefined, projectOf: () => ProjectContext): string | undefined {
+  if (agent === undefined || HOST_PID_ENV[agent] === undefined) return undefined;
+  let projectDir: string;
+  try {
+    projectDir = projectOf().projectDir;
+  } catch {
+    return undefined;
+  }
+  return readHostSession(projectDir, process.ppid, performance.timeOrigin);
 }
 
 // D-C166-NATIVE-CWD-1: a plugin host starts this server in the plugin dir (Codex mcp.json "cwd": "."), so the spawn cwd
@@ -347,6 +368,21 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
     await writer.append(db.path, ownCallRow(project, ctx, name, reply));
   }
 
+  // #1614 D-1614-JOURNAL-WAIT-1: the reply waits for its row at most JOURNAL_REPLY_WAIT_MS. undefined: the row is
+  // written (a failure rejects, as before); else { write } still in flight, which the caller follows (boxed: an async
+  // function that returns a promise would wait for it).
+  async function boundedWrite(write: Promise<void>): Promise<{ write: Promise<void> } | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<true>((resolve) => { timer = setTimeout(resolve, JOURNAL_REPLY_WAIT_MS, true); });
+    const done = write.then(() => false as const);
+    done.catch(() => {}); // a failure after the bound is logged by the caller, never an unhandled rejection
+    try {
+      return (await Promise.race([done, late])) ? { write } : undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // §5 steps 5-7: stateless dispatch; ToolContext is built fresh from each request.
   function dispatch(server: McpServer, tool: RegisteredTool<unknown>) {
     return async (input: unknown, req: ServerContext) => {
@@ -369,11 +405,17 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         return hostRoots.length === 0 ? undefined : hostRoots;
       };
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
+      let cwd: string | undefined;
+      const cwdOf = (): string => (cwd ??= workspaceCwdOf(meta, process.cwd(), process.argv[1]));
+      // D-1529-PI-SERVER-CWD-1 (#1529): pi and omp declare pi:ctx.cwd; on the MCP route the dir the server works in is
+      // that ctx.cwd (the one source the hook path passes too). "" (the bundle dir) stays missing: NO_PROJECT.
+      const piSource = agent !== undefined && getAdapter(agent).projectSource === "pi:ctx.cwd";
+      const piCwdOf = (): string | undefined => (piSource && cwdOf() !== "" ? cwdOf() : undefined);
       let project: ProjectContext | undefined;
       const projectOf = (): ProjectContext => {
         // D-1458-ZED-CWD-1: a known MCP-only host (UNSUPPORTED_HOSTS, e.g. Zed) has no --agent; its project is the spawn folder.
         if (agent === undefined && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined };
+        const src = { env, argv: callArgv, cwd: cwdOf(), piCwd: piCwdOf() };
         project ??= agent === undefined ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
@@ -382,10 +424,13 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
           return projectOf();
         },
         ...(agent === undefined ? {} : { agent }), // D-1410-DOCTOR-NO-PROJECT-1
+        get piCwd(): string | undefined {
+          return piCwdOf(); // D-1529-PI-SERVER-CWD-1: D7 compares the worktree against it (D-R38-PI-D7-1)
+        },
         get hostRoots(): readonly string[] | undefined {
           return hostRootsOf(); // D-1398-HOST-ROOTS-1, D-1436-CC-SCRATCHPAD-1
         },
-        sessionId: sessionIdOf(meta, agent, env, serverId),
+        sessionId: sessionIdOf(meta, agent, env, serverId, () => hostPidSession(agent, projectOf)),
         turn: metaNumber(meta, "turn") ?? 0,
         ...(agent === CC_AGENT && metaString(meta, CC_CALL_META) !== undefined ? { callId: metaString(meta, CC_CALL_META) } : {}),
         signal: req.mcpReq.signal,
@@ -428,10 +473,16 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         }
         if (resolved !== undefined) {
           try {
-            await journal(resolved, ctx, tool.name, reply);
+            const dbPath = resolved.dbPath;
             // D-1457-AFTER-REPLY-1, D-1524-RETENTION-SET-1: a pending state index and the first open's retention run
             // after this reply, on a worker thread.
-            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
+            const after = (): void => buildAfterReply(dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
+            const inFlight = await boundedWrite(journal(resolved, ctx, tool.name, reply));
+            if (inFlight === undefined) after();
+            else {
+              console.error(`context-mode: the journal writer did not answer in ${JOURNAL_REPLY_WAIT_MS} ms; the ${tool.name} reply goes out, its row follows`);
+              inFlight.write.then(after, (err) => console.error(`context-mode: the ${tool.name} journal row failed after its reply: ` + (err instanceof Error ? err.message : String(err))));
+            }
           } catch (err) {
             // D-ORPHAN-WAL-1, ADR-0010 "doctor always answers": a doctor reply that cannot be journaled stays the
             // reply, with one line that says the row was skipped. Every other tool returns the failure.
@@ -480,7 +531,10 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   // D-WIN-EXIT-1: no closeDb here. Its checkpoint and the last-connection close are sync fsyncs on the main thread, and a
   // slow disk took 0.38-4.9 s there, past GP9 "exit < 2 s". Every commit is FULL-synced into the WAL, so the SIGTERM
   // that follows loses nothing: the next open replays the WAL, and the next writer's close or auto-checkpoint merges it.
+  let down = false;
   function shutdown(): void {
+    if (down) return;
+    down = true;
     for (const db of held) {
       try {
         const configDir = resolveConfigDir(process.env);
@@ -497,11 +551,57 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
     shutdown();
     process.kill(process.pid, "SIGTERM");
   }
-  installExitGuard({ onShutdown: shutdown, isTTY: process.stdin.isTTY === true });
-  handle = serveStdio(createServer);
+  // D-1561-EXIT-DRAIN-1 (#1561): off a TTY the transport reads a copy of stdin that ends only when the guard stops the
+  // server, so a request read before EOF still gets its reply (the SDK transport closes on stdin 'end' and then refuses
+  // every send). The drain sees each message read and each one written.
+  const isTTY = process.stdin.isTTY === true;
+  const drain = isTTY ? undefined : requestDrain();
+  installExitGuard({ onShutdown: shutdown, isTTY, ...(drain === undefined ? {} : { drain }) });
+  // #1581 D-1581-TRANSPORT-LOST-1: a transport that closes under the server (a frame over the SDK's read cap, a stdout
+  // error) can send nothing more and stops reading stdin, so stdin 'end' would never come: the server stops itself, as
+  // on EOF, and the cause goes to stderr.
+  const onerror = (err: Error): void => console.error("context-mode: MCP transport: " + err.message);
+  const lost = (): void => { if (!down) stopSelf(); };
+  handle = serveStdio(createServer, drain === undefined ? { onerror } : { onerror, transport: drainedTransport(drain, lost) });
 
   // §5 step 11: the promise is the server's lifetime.
   await new Promise<void>((resolve) => process.once("exit", () => resolve()));
+}
+
+/** D-1561-EXIT-DRAIN-1: the stdio transport over a copy of stdin that does not end with it (shutdown closes the transport),
+ *  telling the drain about every message read and written. */
+function drainedTransport(drain: RequestDrain, lost: () => void): StdioServerTransport {
+  const { PassThrough } = process.getBuiltinModule("node:stream") as typeof import("node:stream");
+  const input = new PassThrough();
+  process.stdin.pipe(input, { end: false });
+  const wire = new StdioServerTransport(input, process.stdout);
+  let onmessage: StdioServerTransport["onmessage"];
+  Object.defineProperty(wire, "onmessage", {
+    configurable: true,
+    get: () => (onmessage === undefined ? undefined : read),
+    set: (fn: StdioServerTransport["onmessage"]) => { onmessage = fn; },
+  });
+  // #1581 D-1581-TRANSPORT-LOST-1: after the SDK's own close handler, the server stops.
+  let onclose: StdioServerTransport["onclose"];
+  Object.defineProperty(wire, "onclose", {
+    configurable: true,
+    get: () => closed,
+    set: (fn: StdioServerTransport["onclose"]) => { onclose = fn; },
+  });
+  const closed = (): void => {
+    try {
+      onclose?.();
+    } finally {
+      lost();
+    }
+  };
+  const read: NonNullable<StdioServerTransport["onmessage"]> = (message) => {
+    drain.read(message);
+    onmessage?.(message);
+  };
+  const send = wire.send.bind(wire);
+  wire.send = (message) => send(message).finally(() => drain.sent(message));
+  return wire;
 }
 
 // The bundle (server.mjs) is the process entry, so import.meta.main is true there; a unit test that

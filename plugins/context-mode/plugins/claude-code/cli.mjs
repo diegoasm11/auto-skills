@@ -8,14 +8,15 @@ var __export = (target, all) => {
 
 // src/entries/cli.ts
 import { spawn as spawn6 } from "node:child_process";
-import { readFileSync as readFileSync16, realpathSync as realpathSync12 } from "node:fs";
-import path16 from "node:path";
+import { readFileSync as readFileSync18, realpathSync as realpathSync13 } from "node:fs";
+import path17 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // src/core/contracts/constants.ts
 var SERVER_KEY = "context-mode";
 var TOOL_ORDER = Object.freeze(["ctx_execute", "ctx_batch", "ctx_index", "ctx_search", "ctx_resume", "ctx_stats", "ctx_doctor", "ctx_upgrade", "ctx_purge"]);
 var OUTPUT_CAP = 16384;
+var INDEX_WRITE_CHUNK = 1048576;
 var RANGE_READ_TOOLS = Object.freeze(["Read", "view"]);
 var READ_RANGE_KEYS = Object.freeze(["offset", "limit", "view_range"]);
 var SKILL_LOAD_TOOLS = Object.freeze(["Skill"]);
@@ -152,23 +153,32 @@ var DECAY_X1000 = Object.freeze([
 ]);
 var EXEC_TIMEOUT_MS = 6e5;
 var DB_TIMEOUT_MS = 5e3;
+var SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1e3;
+var SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
 var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
+var GIT_DIR_NAME = ".git";
 var EXEC_LANGUAGES = Object.freeze(["shell", "powershell", "javascript", "typescript", "python"]);
 var SHELL_FAMILY = Object.freeze(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 var PLAIN_OUTPUT_ENV = Object.freeze({ NO_COLOR: "1", FORCE_COLOR: "0" });
 var HOST_SESSION_ENV = Object.freeze({ "claude-code": "CLAUDE_CODE_SESSION_ID" });
 var HOST_SESSION_META = Object.freeze({ zcode: "session_id" });
+var HOST_MESSAGE_TAGS = Object.freeze({
+  "claude-code": Object.freeze(["task-notification", "agent-message", "cross-session-message", "system-reminder", "system-note", "relay", "wake"])
+});
+var HOST_PID_ENV = Object.freeze({ "claude-code": "CLAUDE_PID" });
 var NODE_MIN = "24.15.0";
 var DATA_ROOT = "~/.context-mode";
 var DATA_DIR_ENV = "CONTEXT_MODE_DATA_DIR";
 var HOST_CONFIG_DIR_NAME = ".claude";
 var HOST_PLUGINS_DIR_NAME = "plugins";
 var INSTALLED_PLUGINS_FILE = "installed_plugins.json";
+var CLAUDE_MARKETPLACES_KEY = "extraKnownMarketplaces";
+var KNOWN_MARKETPLACES_FILE = "known_marketplaces.json";
 var PLUGIN_KEY_SEPARATOR = "@";
 var ENABLED_PLUGINS_KEY = "enabledPlugins";
 var SETTINGS_LOCAL_FILE = "settings.local.json";
@@ -190,6 +200,8 @@ var DENY_WHAT = Object.freeze({
   build: "This build command",
   webfetch: "WebFetch"
 });
+var DENY_EXEC_TOOL = "ctx_execute";
+var ROUTE_TOOLS = Object.freeze(["ctx_search", DENY_EXEC_TOOL]);
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
 var HOOK_FAIL_TOOL_KEYS = Object.freeze(["tool_name", "toolName", "tool"]);
 var HOOK_FAIL_EVENT_KEYS = Object.freeze(["hook_event_name", "hookEventName", "type"]);
@@ -204,9 +216,9 @@ var HOOK_FAIL_TOOLS = Object.freeze({
   fetch: Object.freeze(["WebFetch", "web_fetch", "fetch"])
 });
 var HOOK_FAIL_REDIRECT = Object.freeze({
-  read: "Read the file in parts with offset and limit, or process it with ctx_execute(language, code); only what you print comes back.",
-  shell: "Run the command with ctx_execute(language, code) or ctx_batch instead; only the part that matches your intent comes back.",
-  grep: "Search with ctx_execute(language, code), or index the files with ctx_index and query them with ctx_search.",
+  read: 'Read it in parts with offset and limit, or call ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
+  shell: 'Call ctx_execute({language:"shell",code:"ls"}) or ctx_batch instead; only the part that matches your intent comes back.',
+  grep: 'Call ctx_execute({language:"shell",code:"grep -rn x ."}), or ctx_index the files and query ctx_search.',
   fetch: "Index the URL with ctx_index and query it with ctx_search."
 });
 var BOUNDED_COMMANDS = Object.freeze(["pwd", "whoami", "uname", "id", "realpath", "ln"]);
@@ -224,6 +236,7 @@ var INLINE_HTTP_CALLS = Object.freeze(["requests.get(", "requests.post(", "reque
 var SHELL_DUMP_COMMANDS = Object.freeze(["cat", "head", "tail", "sed", "less", "jq", "bat", "more"]);
 var DUMP_COUNT_COMMANDS = Object.freeze(["head", "tail"]);
 var DUMP_COUNT_FLAGS = Object.freeze(["-n", "-c", "--lines", "--bytes"]);
+var DUMP_BYTE_FLAGS = Object.freeze(["-c", "--bytes"]);
 var SED_QUIET_FLAGS = Object.freeze(["-n", "--quiet", "--silent"]);
 var READ_PATH_KEYS = Object.freeze(["file_path", "absolute_path", "path", "filePath"]);
 var READ_MEDIA_TYPES = Object.freeze({
@@ -300,20 +313,22 @@ var DOCTOR_LABEL = Object.freeze({
 });
 var REPORT_SOURCE_LABEL = "ctx_doctor:report";
 var REPORT_POINTER = `ctx_search({queries:["FAIL","PASS","UNKNOWN"], source:${JSON.stringify(REPORT_SOURCE_LABEL)}})`;
+var D1_PACKAGE_FILE = "package.json";
 var GIT_LS_REMOTE_TAG_ARGS = Object.freeze(["--tags", "--refs"]);
 var RELEASE_TAG_PATTERN = "v*";
 var D1_GIT_CHECK_FIX = `git ls-remote --tags --refs ${RELEASE_REPO_URL} "${RELEASE_TAG_PATTERN}"`;
 var D1_PRERELEASE_SEP = "-";
 var D1_DEFAULT_TAG = "latest";
-var D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org`;
-function D2_NODE_DETAIL(version) {
-  return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version}`;
+var D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org; put it first on PATH, then restart the agent`;
+function D2_NODE_DETAIL(version, file) {
+  return `Context Mode needs Node ${NODE_MIN} or newer; you have ${version} (${file})`;
 }
 var D2_SQLITE_DETAIL = "node:sqlite failed to load";
 var D2_SQLITE_FIX = "run ctx_doctor";
 var D3_PARTS = Object.freeze(["MCP entry", "hook entries", "hook timeout"]);
 var PLUGIN_CACHE_DIR_NAME = "cache";
 var PLUGIN_MARKETPLACE_NAME = "context-mode";
+var RELEASE_SUMS_FILE = "SHA256SUMS";
 var AGENT_HOME_DIR = Object.freeze({
   "claude-code": [".claude"],
   codex: [".codex"],
@@ -331,6 +346,8 @@ var AGENT_HOME_DIR = Object.freeze({
 var UPGRADE_MODES = Object.freeze(["upgrade", "uninstall"]);
 var GIT_CLONE_ARGS = Object.freeze(["clone", "--depth", "1", "--branch"]);
 var GIT_HEAD_SHA_ARGS = Object.freeze(["rev-parse", "HEAD"]);
+var SUMS_LINE_SEP = "  ";
+var SUMS_HASH_ALGORITHM = "sha256";
 var GIT_NO_PROMPT_ENV = Object.freeze({ GIT_TERMINAL_PROMPT: "0" });
 var GIT_NO_CRLF_ENV = Object.freeze({ GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.autocrlf", GIT_CONFIG_VALUE_0: "false" });
 var WIN_SHELL_LANGS = Object.freeze(["shell", "bash", "sh"]);
@@ -449,9 +466,12 @@ var REGEX_SPECIAL_CHARS = ".*+?^${}()|[]\\";
 var REGEX_ESCAPE = "\\";
 var CODEX_FEATURES_HOOKS_KEY = Object.freeze(["features", "hooks"]);
 var DB_SIBLING_SUFFIXES = Object.freeze(["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]);
+var SUMS_LINE_END = "\n";
+var HASH_ENCODING = "hex";
 var UPGRADE_HOST_COMMAND = Object.freeze({
   "claude-code": "claude plugin marketplace update context-mode && claude plugin update context-mode@context-mode",
-  codex: "codex plugin marketplace upgrade context-mode",
+  codex: "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex",
+  // #1599: setup writes the hook trust Codex asks again
   gemini: "gemini extensions update context-mode",
   qwen: "qwen extensions update context-mode",
   pi: "pi update --extensions",
@@ -461,7 +481,8 @@ var UPGRADE_HOST_COMMAND = Object.freeze({
   "copilot-cli": "npm i -g context-mode && context-mode setup --agents copilot-cli",
   vscode: "npm i -g context-mode && context-mode setup --agents vscode",
   kiro: "npm i -g context-mode && context-mode setup --agents kiro",
-  zcode: "npm i -g context-mode && context-mode setup --agents zcode"
+  zcode: "zcode plugins update context-mode@context-mode"
+  // #1598: the marketplace plugin ZCode loads
 });
 var PI_GIT_PACKAGE = "git:github.com/mksglu/context-mode@release";
 var OPENCODE_GIT_SPEC = "git+https://github.com/mksglu/context-mode.git#release";
@@ -500,6 +521,8 @@ var PI_NPM_DIR = "npm";
 var PI_NPM_UPDATE_ARGS = Object.freeze(["update", V1_PI_PACKAGE]);
 var PI_NODE_MODULES_DIR = "node_modules";
 var PI_PACKAGE_JSON_FILE = "package.json";
+var OMP_MARKET_ID = "context-mode@context-mode";
+var OMP_MARKET_INSTALL = "omp plugin install " + OMP_MARKET_ID;
 var PI_CURRENT_MAJOR = 2;
 var V1_OPENCODE_PLUGIN_SPEC = "context-mode";
 var OPENCODE_CACHE_PACKAGES_DIR = "packages";
@@ -709,9 +732,9 @@ function canonicalName(name, ownPrefix) {
   if (name.startsWith(ownPrefix)) return name.slice(ownPrefix.length);
   if (!name.startsWith(MCP_PREFIX)) return name;
   const rest = name.slice(MCP_PREFIX.length);
-  const sep3 = rest.indexOf(MCP_SEP);
-  if (sep3 < 0) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP.length);
+  const sep4 = rest.indexOf(MCP_SEP);
+  if (sep4 < 0) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP.length);
 }
 function outputOf(resp) {
   if (resp === void 0) return "";
@@ -1101,11 +1124,15 @@ var NATIVE_EVENTS = {
   preToolUse: { event: "PreToolUse", casing: "camel", failure: false },
   postToolUse: { event: "PostToolUse", casing: "camel", failure: false },
   postToolUseFailure: { event: "PostToolUse", casing: "camel", failure: true },
+  // D-1583-COPILOT-PRECOMPACT-1 (#1583): preCompact {sessionId, cwd, transcriptPath, trigger, customInstructions} is the
+  // host's one compaction event (docs.github.com/en/copilot/reference/hooks-configuration); it sets the pending flag.
+  preCompact: { event: "PreCompact", casing: "camel", failure: false },
   SessionStart: { event: "SessionStart", casing: "snake", failure: false },
   UserPromptSubmit: { event: "UserPromptSubmit", casing: "snake", failure: false },
   PreToolUse: { event: "PreToolUse", casing: "snake", failure: false },
   PostToolUse: { event: "PostToolUse", casing: "snake", failure: false },
-  PostToolUseFailure: { event: "PostToolUse", casing: "snake", failure: true }
+  PostToolUseFailure: { event: "PostToolUse", casing: "snake", failure: true },
+  PreCompact: { event: "PreCompact", casing: "snake", failure: false }
 };
 var COPILOT_SOURCES = { startup: "startup", resume: "resume", new: "startup" };
 var KEYS = {
@@ -1145,23 +1172,28 @@ var RESULT_KEYS = {
   camel: { type: "resultType", text: "textResultForLlm" },
   snake: { type: "result_type", text: "text_result_for_llm" }
 };
-function readResult3(v, casing, failure) {
+function readResult3(v, casing, failure, error) {
   const k = RESULT_KEYS[casing];
   const r2 = isRecord(v) ? v : {};
-  const text2 = typeof r2[k.text] === "string" ? r2[k.text] : "";
+  const text2 = typeof r2[k.text] === "string" ? r2[k.text] : failure && typeof error === "string" ? error : "";
   const isError = failure || typeof r2[k.type] === "string" && r2[k.type] !== RESULT_SUCCESS;
   return { isError, bytes: Buffer.byteLength(text2), text: text2 };
 }
 var EVENT_BY_KEY = [
-  ["toolResult", "postToolUse"],
-  ["toolName", "preToolUse"],
-  ["prompt", "userPromptSubmitted"],
-  ["source", "sessionStart"]
+  [["toolResult"], "postToolUse"],
+  [["toolName", "error"], "postToolUseFailure"],
+  [["toolName"], "preToolUse"],
+  [["prompt"], "userPromptSubmitted"],
+  [["source"], "sessionStart"],
+  [["trigger"], "preCompact"]
 ];
+function eventByKey(raw, rows) {
+  return rows.find(([keys]) => keys.every((key) => Object.hasOwn(raw, key)))?.[1];
+}
 function eventName(raw) {
   if (typeof raw.hookEventName === "string") return raw.hookEventName;
   if (raw.hook_event_name !== void 0) return raw.hook_event_name;
-  return EVENT_BY_KEY.find(([key]) => Object.hasOwn(raw, key))?.[1];
+  return eventByKey(raw, EVENT_BY_KEY);
 }
 function decode5(raw) {
   if (!isRecord(raw)) throw new Error("copilot-cli: hook payload is not a JSON object");
@@ -1178,7 +1210,7 @@ function decode5(raw) {
     const tool = { name: toolName, canonicalName: canonicalName3(toolName), input: viewRange(toolName, readArgs(raw[k.args])) };
     ev.tool = tool;
   }
-  if (event === "PostToolUse") ev.result = readResult3(raw[k.result], native.casing, native.failure);
+  if (event === "PostToolUse") ev.result = readResult3(raw[k.result], native.casing, native.failure, raw.error);
   return ev;
 }
 var EMPTY3 = { stdout: "", exitCode: 0 };
@@ -1221,9 +1253,9 @@ function canonicalName4(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL4, name)) return NATIVE_TO_CANONICAL4[name];
   if (!name.startsWith(MCP_PREFIX2)) return name;
   const rest = name.slice(MCP_PREFIX2.length);
-  const sep3 = rest.indexOf(MCP_SEP2);
-  if (sep3 <= 0 || sep3 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP2.length);
+  const sep4 = rest.indexOf(MCP_SEP2);
+  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP2.length);
 }
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 function policyInput(name, canonical, input) {
@@ -1250,19 +1282,22 @@ function readResult4(resp) {
   const isError = typeof resp === "object" && resp !== null && resp.is_error === true;
   return { isError, bytes: Buffer.byteLength(text2), text: text2 };
 }
+var CAMEL_FAILURE = "postToolUseFailure";
 var CAMEL_EVENTS = {
   sessionStart: "SessionStart",
   userPromptSubmitted: "UserPromptSubmit",
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
+  [CAMEL_FAILURE]: "PostToolUse",
   preCompact: "PreCompact"
 };
 var EVENT_BY_KEY2 = [
-  ["toolResult", "postToolUse"],
-  ["toolName", "preToolUse"],
-  ["prompt", "userPromptSubmitted"],
-  ["source", "sessionStart"],
-  ["trigger", "preCompact"]
+  [["toolResult"], "postToolUse"],
+  [["toolName", "error"], CAMEL_FAILURE],
+  [["toolName"], "preToolUse"],
+  [["prompt"], "userPromptSubmitted"],
+  [["source"], "sessionStart"],
+  [["trigger"], "preCompact"]
 ];
 var SESSION_SOURCES = { new: "startup", startup: "startup", resume: "resume" };
 var RESULT_SUCCESS2 = "success";
@@ -1279,10 +1314,10 @@ function readArgs2(v) {
     return {};
   }
 }
-function readCamelResult(v) {
+function readCamelResult(v, failure, error) {
   const r2 = isRecord2(v) ? v : {};
-  const text2 = typeof r2.textResultForLlm === "string" ? r2.textResultForLlm : "";
-  return { isError: typeof r2.resultType === "string" && r2.resultType !== RESULT_SUCCESS2, bytes: Buffer.byteLength(text2), text: text2 };
+  const text2 = typeof r2.textResultForLlm === "string" ? r2.textResultForLlm : failure && typeof error === "string" ? error : "";
+  return { isError: failure || typeof r2.resultType === "string" && r2.resultType !== RESULT_SUCCESS2, bytes: Buffer.byteLength(text2), text: text2 };
 }
 function decodeCamel(p3, name) {
   const event = typeof name === "string" ? CAMEL_EVENTS[name] ?? VSCODE_EVENTS.find((e) => e === name) : void 0;
@@ -1295,7 +1330,7 @@ function decodeCamel(p3, name) {
     const canonical = canonicalName4(toolName);
     ev.tool = { name: toolName, canonicalName: canonical, input: policyInput(toolName, canonical, readArgs2(p3.toolArgs)) };
   }
-  if (event === "PostToolUse") ev.result = readCamelResult(p3.toolResult);
+  if (event === "PostToolUse") ev.result = readCamelResult(p3.toolResult, name === CAMEL_FAILURE, p3.error);
   return ev;
 }
 function decode6(raw) {
@@ -1303,7 +1338,7 @@ function decode6(raw) {
   const p3 = raw;
   if (p3.hookEventName !== void 0) return decodeCamel(p3, p3.hookEventName);
   if (p3.hook_event_name === void 0) {
-    const byKey = EVENT_BY_KEY2.find(([key]) => Object.hasOwn(p3, key))?.[1];
+    const byKey = EVENT_BY_KEY2.find(([keys]) => keys.every((key) => Object.hasOwn(p3, key)))?.[1];
     if (byKey === void 0) throw new Error("vscode: missing required field hook_event_name");
     return decodeCamel(p3, byKey);
   }
@@ -1352,9 +1387,9 @@ function canonicalName5(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL5, name)) return NATIVE_TO_CANONICAL5[name];
   if (!name.startsWith(MCP_PREFIX3)) return name;
   const rest = name.slice(MCP_PREFIX3.length);
-  const sep3 = rest.indexOf(MCP_SEP3);
-  if (sep3 <= 0 || sep3 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP3.length);
+  const sep4 = rest.indexOf(MCP_SEP3);
+  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP3.length);
 }
 function readResult5(resp) {
   const text2 = resp === void 0 ? "" : typeof resp === "string" ? resp : JSON.stringify(resp);
@@ -1401,7 +1436,17 @@ function encode7(ev, d, _extra) {
 var TOOL_NAME_PREFIX8 = "mcp__context-mode__";
 var PLUGIN_TOOL_NAME_PREFIX = "mcp__plugin_context-mode_context-mode__";
 var ZCODE_SOURCES = { startup: "startup", resume: "resume", clear: "clear", compact: "compact" };
-var TWINS = { hook_event_name: "hookEventName", session_id: "sessionId" };
+var TWINS = {
+  hook_event_name: "hookEventName",
+  session_id: "sessionId",
+  tool_name: "toolName",
+  tool_input: "toolInput",
+  tool_response: "toolResponse",
+  tool_use_id: "toolUseId",
+  transcript_path: "transcriptPath",
+  agent_type: "agentType",
+  agent_id: "agentId"
+};
 var FAILURE_EVENT3 = "PostToolUseFailure";
 function decode8(raw) {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("zcode: hook payload is not a JSON object");
@@ -1460,6 +1505,7 @@ function decode9(raw) {
     if (typeof p3.toolCallId === "string") ev.tool.callId = p3.toolCallId;
   }
   if (row.event === "PostToolUse") ev.result = readResult6(p3);
+  if (p3.ctxTools === false) ev.ctxTools = false;
   if (typeof p3.turn === "number") ev.turn = p3.turn;
   return ev;
 }
@@ -1640,7 +1686,8 @@ var ADAPTERS = Object.freeze([
     nativeTools: { shell: [...SHELL_TOOL_NAMES2] },
     execReadOnlyHint: false,
     // D-PWSH-DUMP-1
-    eventMap: { SessionStart: "sessionStart", UserPromptSubmit: "userPromptSubmitted", PreToolUse: "preToolUse", PostToolUse: "postToolUse" },
+    // D-1583-COPILOT-PRECOMPACT-1 (#1583): preCompact sets the pending flag, as on vscode (D-M3-A4-1).
+    eventMap: { SessionStart: "sessionStart", UserPromptSubmit: "userPromptSubmitted", PreToolUse: "preToolUse", PostToolUse: "postToolUse", PreCompact: "preCompact" },
     compactDelivery: "pending-flag",
     compactSummary: "none",
     hookTimeoutMs: HOOK_TIMEOUT_MS,
@@ -1795,7 +1842,7 @@ function UNSUPPORTED_SETUP_LINE(name) {
 }
 function segmentsOf(dir) {
   let parts = [dir];
-  for (const sep3 of V1_PATH_SEPS) parts = parts.flatMap((p3) => p3.split(sep3));
+  for (const sep4 of V1_PATH_SEPS) parts = parts.flatMap((p3) => p3.split(sep4));
   return parts;
 }
 function hasRun(parts, run) {
@@ -1808,8 +1855,9 @@ function unsupportedHostOf(sig) {
     const hit = UNSUPPORTED_HOSTS.find((h2) => h2.clientNames.includes(n3));
     if (hit !== void 0) return hit;
   }
-  if (sig.bundleDir !== void 0) {
-    const parts = segmentsOf(sig.bundleDir);
+  for (const dir of [sig.bundleDir, sig.worktree]) {
+    if (dir === void 0) continue;
+    const parts = segmentsOf(dir);
     const hit = UNSUPPORTED_HOSTS.find((h2) => h2.pluginPaths.some((p3) => hasRun(parts, p3)));
     if (hit !== void 0) return hit;
   }
@@ -2032,11 +2080,11 @@ Examples:
 };
 
 // src/cli/commands.ts
-import { spawnSync as spawnSync5 } from "node:child_process";
-import { createHash as createHash3 } from "node:crypto";
+import { spawnSync as spawnSync6 } from "node:child_process";
+import { createHash as createHash4 } from "node:crypto";
 import { existsSync as existsSync20, mkdirSync as mkdirSync6, writeFileSync as writeFileSync4 } from "node:fs";
 import os from "node:os";
-import path15 from "node:path";
+import path16 from "node:path";
 
 // node_modules/@clack/prompts/dist/index.mjs
 var dist_exports = {};
@@ -4969,12 +5017,12 @@ ${i2}
 }).prompt();
 
 // src/core/project/config-dir.ts
-import { basename, dirname as dirname2, join as join2, posix, resolve, win32 } from "node:path";
+import { basename, dirname as dirname2, isAbsolute, join as join2, posix, resolve, win32 } from "node:path";
 
 // src/core/contracts/errors.ts
 var ERROR_TEXT = Object.freeze({
-  NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have <v>. Fix: nvm install 24, or install it from https://nodejs.org.",
-  // #1328 D-NODE-OLD-1
+  NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have <v> (<file>). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.",
+  // #1328 D-NODE-OLD-1, #1530 D-1530-NODE-FILE-1
   NO_SQLITE: "node:sqlite failed to load. Fix: run ctx_doctor.",
   DB_GONE: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.",
   // D-ORPHAN-WAL-1
@@ -4991,8 +5039,12 @@ var ERROR_TEXT = Object.freeze({
   INVALID_ARGS: "Invalid argument <field>. Fix: <action>.",
   ONE_OF_INPUT: "Pass exactly one of <names>. Fix: drop the extra field.",
   SPAWN_FAILED: "Failed to start the process: <detail>. Fix: check the command and PATH.",
+  KILLED_BY_SIGNAL: "Killed by signal <sig>: the process started and the signal ended it. Fix: check what sent <sig> (the command itself, a memory limit or a timeout tool); the command and PATH are fine.",
+  // #1605 D-1605-BATCH-SIGNAL-1
   DB_CORRUPT: "context.db failed integrity_check. Fix: run ctx_doctor.",
   SCHEMA_STALE: "context.db schema is version <found>, expected <want>. Fix: run ctx_doctor.",
+  STORE_MIGRATING: "context.db moves from schema version <found> to <want> after this reply. Fix: call the tool again in a moment.",
+  // #1597 D-1597-REBUILD-DEFER-1
   NO_GIT_DIR: "No git repository at <path>. Fix: run context-mode inside a git repository.",
   NO_HOME: "Env var <name> is not set. Fix: set <name> to your home directory.",
   PLUGIN_ROOT_MISSING: "Plugin root for <agent> not found at <path>. Fix: run ctx_upgrade.",
@@ -5091,14 +5143,14 @@ function kiroDirOf(env, home, platform = process.platform) {
   if (!p3.isAbsolute(up) && up.split(p3.sep)[0] !== "..") return fallback;
   return abs;
 }
-function realOrSelf(path17) {
+function realOrSelf(path18) {
   const tail = [];
-  for (let at = path17; ; ) {
+  for (let at = path18; ; ) {
     try {
       return join2(realpathSync.native(at), ...tail.reverse());
     } catch {
       const up = dirname2(at);
-      if (up === at) return path17;
+      if (up === at) return path18;
       tail.push(basename(at));
       at = up;
     }
@@ -5147,14 +5199,20 @@ function ownMcpFileOf(agent, file, env, home) {
   if (agent === "kiro") return join2(kiroDirOf(env, home), ...file.slice(1));
   return agent === "vscode" ? join2(vscodeUserDirOf(env, home), ...file) : join2(home, ...file);
 }
+var HOME_MARK = "~";
 function dataRootOf(env, home) {
   const dir = env[DATA_DIR_ENV];
-  return dir !== void 0 && dir !== "" ? resolve(dir) : join2(home, DATA_ROOT.slice(1));
+  if (dir === void 0 || dir === "") return join2(home, DATA_ROOT.slice(1));
+  if (isAbsolute(dir)) return resolve(dir);
+  const base = home !== "" ? home : homeDirOf(env);
+  if (base === null) return resolve(dir);
+  const rest = dir === HOME_MARK ? "" : dir.startsWith(HOME_MARK + "/") || dir.startsWith(HOME_MARK + "\\") ? dir.slice(HOME_MARK.length + 1) : dir;
+  return resolve(base, rest);
 }
 
 // src/core/ops/doctor-issue.ts
-import { spawnSync } from "node:child_process";
-import { closeSync as closeSync2, existsSync as existsSync12, fstatSync, mkdirSync as mkdirSync4, openSync as openSync2, readFileSync as readFileSync9, readSync as readSync2, realpathSync as realpathSync6, writeFileSync as writeFileSync2 } from "node:fs";
+import { spawnSync as spawnSync2 } from "node:child_process";
+import { closeSync as closeSync2, existsSync as existsSync12, fstatSync, mkdirSync as mkdirSync4, openSync as openSync2, readFileSync as readFileSync9, readSync as readSync2, realpathSync as realpathSync7, writeFileSync as writeFileSync2 } from "node:fs";
 import { delimiter, dirname as dirname8, join as join13 } from "node:path";
 
 // src/core/hooks/fallback.ts
@@ -5165,10 +5223,10 @@ import { extname } from "node:path";
 var { closeSync, openSync, readSync } = process.getBuiltinModule("node:fs");
 
 // src/core/policy/own-file.ts
-import { extname as extname2, join as join4, resolve as resolve3 } from "node:path";
+import { extname as extname2, join as join4, resolve as resolve3, sep as sep2 } from "node:path";
 
 // src/core/project/contain.ts
-import { dirname as dirname3, isAbsolute, join as join3, relative, resolve as resolve2, sep } from "node:path";
+import { dirname as dirname3, isAbsolute as isAbsolute2, join as join3, relative, resolve as resolve2, sep } from "node:path";
 var { lstatSync: lstatSync2, realpathSync: realpathSync2 } = process.getBuiltinModule("node:fs");
 function components(p3) {
   return p3.split(sep).filter((c3) => c3 !== "");
@@ -5188,6 +5246,9 @@ function reachedThroughLink(root, p3) {
   }
   return false;
 }
+
+// src/core/policy/own-file.ts
+var { readdirSync: readdirSync3, realpathSync: realpathSync3 } = process.getBuiltinModule("node:fs");
 
 // src/core/hooks/fallback.ts
 var fs = process.getBuiltinModule("node:fs");
@@ -5217,12 +5278,19 @@ function envValue(env, name, platform = process.platform) {
 
 // src/core/sandbox/runtimes.ts
 import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import path3 from "node:path";
+
+// src/core/sandbox/app-alias.ts
+import { spawnSync } from "node:child_process";
+import { lstatSync as lstatSync3 } from "node:fs";
 import path2 from "node:path";
+
+// src/core/sandbox/runtimes.ts
 var WIN_STARTABLE_EXT = Object.freeze([".exe", ".com"]);
 
 // src/core/sandbox/spawn.ts
 import { spawn as spawn2 } from "node:child_process";
-import path3 from "node:path";
+import path4 from "node:path";
 
 // src/core/sandbox/kill.ts
 import { spawn } from "node:child_process";
@@ -5320,8 +5388,8 @@ CREATE VIRTUAL TABLE line_units USING fts5(
 var { existsSync: existsSync3, linkSync, mkdirSync: mkdirSync2, renameSync, rmSync, statSync: statSync2 } = process.getBuiltinModule("node:fs");
 
 // src/core/ops/doctor-config.ts
-import { existsSync as existsSync11, readdirSync as readdirSync5, readFileSync as readFileSync8 } from "node:fs";
-import { dirname as dirname7, isAbsolute as isAbsolute4, join as join12, resolve as resolve5 } from "node:path";
+import { existsSync as existsSync11, readdirSync as readdirSync6, readFileSync as readFileSync8 } from "node:fs";
+import { dirname as dirname7, isAbsolute as isAbsolute5, join as join12, resolve as resolve5 } from "node:path";
 
 // src/core/ops/host-text.ts
 var BOM_CODE = 65279;
@@ -5347,7 +5415,7 @@ function withLayout(text2, layout) {
 }
 
 // src/core/ops/detect-v1.ts
-import { existsSync as existsSync6, opendirSync, readdirSync as readdirSync3, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync6, opendirSync, readdirSync as readdirSync4, readFileSync as readFileSync3 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join as join8 } from "node:path";
 
@@ -7399,8 +7467,8 @@ function parseTOML(code, options) {
 }
 
 // src/core/ops/atomic-file.ts
-import { mkdirSync as mkdirSync3, renameSync as renameSync2, unlinkSync, writeFileSync } from "node:fs";
-import path4 from "node:path";
+import { chmodSync, lstatSync as lstatSync4, mkdirSync as mkdirSync3, readlinkSync, renameSync as renameSync2, statSync as statSync3, unlinkSync, writeFileSync } from "node:fs";
+import path5 from "node:path";
 function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
@@ -7449,12 +7517,34 @@ function removeTmpFile(tmp, opts = {}) {
   } catch {
   }
 }
+var LINK_HOPS_MAX = 40;
+function landingFile(file) {
+  let cur = file;
+  for (let hop = 0; hop < LINK_HOPS_MAX; hop += 1) {
+    let link;
+    try {
+      if (!lstatSync4(cur).isSymbolicLink()) return cur;
+      link = readlinkSync(cur);
+    } catch {
+      return cur;
+    }
+    cur = path5.resolve(path5.dirname(cur), link);
+  }
+  return cur;
+}
 function atomicWriteFile(file, text2, opts = {}) {
-  mkdirSync3(path4.dirname(file), { recursive: true });
-  const tmp = path4.join(path4.dirname(file), `${ATOMIC_TMP_PREFIX}${path4.basename(file)}${ATOMIC_TMP_MARK}${process.pid}`);
+  const target = landingFile(file);
+  mkdirSync3(path5.dirname(target), { recursive: true });
+  const tmp = path5.join(path5.dirname(target), `${ATOMIC_TMP_PREFIX}${path5.basename(target)}${ATOMIC_TMP_MARK}${process.pid}`);
+  let mode;
+  try {
+    mode = statSync3(target).mode & 4095;
+  } catch {
+  }
   try {
     writeFileSync(tmp, text2);
-    renameWithRetry(tmp, file, opts);
+    if (mode !== void 0) chmodSync(tmp, mode);
+    renameWithRetry(tmp, target, opts);
   } catch (e) {
     removeTmpFile(tmp, opts);
     throw replaceFailure(file, e);
@@ -7484,9 +7574,9 @@ function ownBundleDir() {
 }
 
 // src/core/ops/host-config.ts
-function opencodeConfigFile(path17) {
-  const jsonc = join7(dirname5(path17), OPENCODE_CONFIG_FILES[0]);
-  return existsSync5(jsonc) ? jsonc : path17;
+function opencodeConfigFile(path18) {
+  const jsonc = join7(dirname5(path18), OPENCODE_CONFIG_FILES[0]);
+  return existsSync5(jsonc) ? jsonc : path18;
 }
 function stripJsonComments(text2) {
   let out2 = "";
@@ -7646,14 +7736,14 @@ function scanToml(text2) {
       continue;
     }
     if (!node.resolvedKey.every((seg) => typeof seg === "string")) continue;
-    const path17 = node.resolvedKey;
-    for (const kv of node.body) addKey(path17, kv);
+    const path18 = node.resolvedKey;
+    for (const kv of node.body) addKey(path18, kv);
     if (node.kind !== "standard") continue;
     const start = lineStartOf(text2, node.range[0]);
     const headEnd = lineEndOf(text2, node.key.range[1]);
     const last2 = node.body[node.body.length - 1];
     tables.push({
-      path: path17,
+      path: path18,
       header: text2.slice(start, text2[headEnd - 1] === "\n" ? headEnd - 1 : headEnd),
       start,
       end: last2 === void 0 ? headEnd : lineEndOf(text2, last2.range[1])
@@ -7664,17 +7754,24 @@ function scanToml(text2) {
 function tomlTableSpans(text2) {
   return scanToml(text2).tables;
 }
-function parseHostConfig(agent, path17, text2, format) {
+function parseReason(e) {
+  const at = e.message.indexOf('"');
+  if (at === -1) return e.message;
+  let head = e.message.slice(0, at).trimEnd();
+  if (head.endsWith("...")) head = head.slice(0, -3).trimEnd();
+  return head.endsWith(",") ? head.slice(0, -1) : head;
+}
+function parseHostConfig(agent, path18, text2, format) {
   try {
     return format === "toml" ? scanToml(text2).value : scanJson(text2, format).value;
   } catch (e) {
-    const detail = e instanceof ParseError ? `line ${e.lineNumber}, column ${e.column + 1}: ${e.message}` : e instanceof SyntaxError ? e.message : void 0;
-    throw new CtxError("CONFIG_PARSE_FAILED", detail === void 0 ? { agent, path: path17, format } : { agent, path: path17, format, detail });
+    const detail = e instanceof ParseError ? `line ${e.lineNumber}, column ${e.column + 1}: ${e.message}` : e instanceof SyntaxError ? parseReason(e) : void 0;
+    throw new CtxError("CONFIG_PARSE_FAILED", detail === void 0 ? { agent, path: path18, format } : { agent, path: path18, format, detail });
   }
 }
-function hostConfigValueAt(value, path17) {
+function hostConfigValueAt(value, path18) {
   let cur = value;
-  for (const seg of path17) {
+  for (const seg of path18) {
     if (!isPlainObject(cur)) return void 0;
     cur = cur[seg];
   }
@@ -7707,9 +7804,9 @@ function indentUnit(root, clean) {
 function render(value, unit, base) {
   return JSON.stringify(value, null, unit).split("\n").join("\n" + base);
 }
-function nest(path17, value) {
+function nest(path18, value) {
   let out2 = value;
-  for (let k = path17.length - 1; k >= 0; k -= 1) out2 = { [path17[k]]: out2 };
+  for (let k = path18.length - 1; k >= 0; k -= 1) out2 = { [path18[k]]: out2 };
   return out2;
 }
 function dropJsonMember(text2, clean, obj, m3) {
@@ -7728,32 +7825,32 @@ function dropJsonMember(text2, clean, obj, m3) {
   } else while (clean[end] === " " || clean[end] === "	") end += 1;
   return text2.slice(0, start) + text2.slice(end);
 }
-function setJsonText(text2, format, path17, value) {
+function setJsonText(text2, format, path18, value) {
   const doc = scanJson(text2, format);
   const unit = indentUnit(doc.root, doc.clean);
-  if (doc.root === null) return value === void 0 ? text2 : render(nest(path17, value), unit, "") + "\n";
+  if (doc.root === null) return value === void 0 ? text2 : render(nest(path18, value), unit, "") + "\n";
   let node = doc.root;
   let depth = 0;
   let owner;
   let hitMember;
-  while (depth < path17.length && node.kind === "object") {
-    const hit = node.members.find((m3) => m3.key === path17[depth]);
+  while (depth < path18.length && node.kind === "object") {
+    const hit = node.members.find((m3) => m3.key === path18[depth]);
     if (hit === void 0) break;
     owner = node;
     hitMember = hit;
     node = hit.node;
     depth += 1;
   }
-  if (value === void 0) return depth === path17.length && owner !== void 0 && hitMember !== void 0 ? dropJsonMember(text2, doc.clean, owner, hitMember) : text2;
-  if (depth === path17.length) {
+  if (value === void 0) return depth === path18.length && owner !== void 0 && hitMember !== void 0 ? dropJsonMember(text2, doc.clean, owner, hitMember) : text2;
+  if (depth === path18.length) {
     return text2.slice(0, node.start) + render(value, unit, lineIndent(doc.clean, node.start)) + text2.slice(node.end);
   }
-  if (node.kind !== "object") throw new SyntaxError("not an object at " + path17.slice(0, depth).join("."));
-  const rest = nest(path17.slice(depth + 1), value);
+  if (node.kind !== "object") throw new SyntaxError("not an object at " + path18.slice(0, depth).join("."));
+  const rest = nest(path18.slice(depth + 1), value);
   const last2 = node.members[node.members.length - 1];
   if (last2 === void 0) {
     const base2 = lineIndent(doc.clean, node.start);
-    const member2 = "\n" + base2 + unit + JSON.stringify(path17[depth]) + ": " + render(rest, unit, base2 + unit) + "\n" + base2;
+    const member2 = "\n" + base2 + unit + JSON.stringify(path18[depth]) + ": " + render(rest, unit, base2 + unit) + "\n" + base2;
     return text2.slice(0, node.start + 1) + member2 + text2.slice(node.end - 1);
   }
   const base = lineIndent(doc.clean, last2.keyStart);
@@ -7761,7 +7858,7 @@ function setJsonText(text2, format, path17, value) {
   while (" 	\r\n".includes(doc.clean[at])) at += 1;
   const trailing = doc.clean[at] === ",";
   const insertAt = trailing ? at + 1 : last2.node.end;
-  const member = (trailing ? "" : ",") + "\n" + base + JSON.stringify(path17[depth]) + ": " + render(rest, unit, base);
+  const member = (trailing ? "" : ",") + "\n" + base + JSON.stringify(path18[depth]) + ": " + render(rest, unit, base);
   return text2.slice(0, insertAt) + member + text2.slice(insertAt);
 }
 function tomlScalar(v) {
@@ -7779,17 +7876,17 @@ function tomlHeaderKey(seg) {
   }
   return seg;
 }
-function tomlBlock(path17, value) {
-  let out2 = "[" + path17.map(tomlHeaderKey).join(".") + "]\n";
+function tomlBlock(path18, value) {
+  let out2 = "[" + path18.map(tomlHeaderKey).join(".") + "]\n";
   const subs = [];
   for (const [k, v] of Object.entries(value)) {
-    if (isPlainObject(v)) subs.push(tomlBlock([...path17, k], v));
+    if (isPlainObject(v)) subs.push(tomlBlock([...path18, k], v));
     else out2 += tomlHeaderKey(k) + " = " + tomlScalar(v) + "\n";
   }
   return [out2, ...subs].join("\n");
 }
-function under(path17, prefix) {
-  return path17.length >= prefix.length && prefix.every((seg, k) => path17[k] === seg);
+function under(path18, prefix) {
+  return path18.length >= prefix.length && prefix.every((seg, k) => path18[k] === seg);
 }
 function keyLineRange(text2, k) {
   const ls = lineStartOf(text2, k.start);
@@ -7806,40 +7903,40 @@ function withValueAt(root, rel, value) {
   else base[rel[0]] = next;
   return base;
 }
-function replaceToml(text2, doc, path17, value) {
-  const block2 = value === void 0 ? "" : tomlBlock(path17, value);
-  const owned = doc.tables.filter((t2) => under(t2.path, path17));
-  const cuts = doc.keys.filter((k) => under(k.full, path17) && !under(k.base, path17)).map((k) => [...keyLineRange(text2, k), ""]);
+function replaceToml(text2, doc, path18, value) {
+  const block2 = value === void 0 ? "" : tomlBlock(path18, value);
+  const owned = doc.tables.filter((t2) => under(t2.path, path18));
+  const cuts = doc.keys.filter((k) => under(k.full, path18) && !under(k.base, path18)).map((k) => [...keyLineRange(text2, k), ""]);
   owned.forEach((t2, n3) => cuts.push([t2.start, t2.end, n3 === 0 ? block2 : ""]));
   cuts.sort((a2, b3) => b3[0] - a2[0]);
   let out2 = text2;
   for (const [s, e, put] of cuts) out2 = out2.slice(0, s) + put + out2.slice(e);
   if (owned.length > 0 || block2 === "") return out2;
-  const sep3 = out2 === "" ? "" : out2.endsWith("\n\n") ? "" : out2.endsWith("\n") ? "\n" : "\n\n";
-  return out2 + sep3 + block2;
+  const sep4 = out2 === "" ? "" : out2.endsWith("\n\n") ? "" : out2.endsWith("\n") ? "\n" : "\n\n";
+  return out2 + sep4 + block2;
 }
 var tableLike = (v) => v === void 0 || isPlainObject(v);
-function setTomlText(text2, path17, value) {
+function setTomlText(text2, path18, value) {
   if (value !== void 0 && !isPlainObject(value)) throw new SyntaxError("TOML edits replace a whole table");
   const doc = scanToml(text2);
-  const cur = hostConfigValueAt(doc.value, path17);
+  const cur = hostConfigValueAt(doc.value, path18);
   if (sameValue(cur, value)) return text2;
-  const inline = doc.keys.find((k) => k.inline && k.full.length < path17.length && under(path17, k.full));
+  const inline = doc.keys.find((k) => k.inline && k.full.length < path18.length && under(path18, k.full));
   if (inline !== void 0) {
-    const whole = withValueAt(hostConfigValueAt(doc.value, inline.full), path17.slice(inline.full.length), value);
+    const whole = withValueAt(hostConfigValueAt(doc.value, inline.full), path18.slice(inline.full.length), value);
     return replaceToml(text2, doc, inline.full, whole);
   }
   if (isPlainObject(cur) && isPlainObject(value)) {
     const names = [.../* @__PURE__ */ new Set([...Object.keys(cur), ...Object.keys(value)])].filter((k) => !sameValue(cur[k], value[k]));
     if (names.every((k) => tableLike(cur[k]) && tableLike(value[k]))) {
       let out2 = text2;
-      for (const k of names) out2 = setTomlText(out2, [...path17, k], value[k]);
+      for (const k of names) out2 = setTomlText(out2, [...path18, k], value[k]);
       return out2;
     }
   }
-  return replaceToml(text2, doc, path17, value);
+  return replaceToml(text2, doc, path18, value);
 }
-function setText(agent, path17, text2, format, key, value) {
+function setText(agent, path18, text2, format, key, value) {
   try {
     if (format !== "toml") return setJsonText(text2, format, key, value);
     const out2 = setTomlText(text2, key, value);
@@ -7848,13 +7945,13 @@ function setText(agent, path17, text2, format, key, value) {
     if (!sameValue(landed, value) && !(emptyTable && landed === void 0)) throw new SyntaxError("edit did not land");
     return out2;
   } catch {
-    throw new CtxError("CONFIG_PARSE_FAILED", { agent, path: path17, format });
+    throw new CtxError("CONFIG_PARSE_FAILED", { agent, path: path18, format });
   }
 }
 function isNodeCommand(command) {
   if (typeof command !== "string") return false;
   let at = -1;
-  for (const sep3 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep3));
+  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, command.lastIndexOf(sep4));
   const exe = command.slice(at + 1).toLowerCase();
   return exe === HOST_NODE_COMMAND || exe === HOST_NODE_COMMAND + EXE_SUFFIX;
 }
@@ -7866,26 +7963,26 @@ function ownMcpValue(agent, node, server) {
 function opencodePluginFile() {
   return ownBundleDir();
 }
-function applyEdits(agent, path17, text2, format, wanted) {
-  const parsed = parseHostConfig(agent, path17, text2, format);
+function applyEdits(agent, path18, text2, format, wanted) {
+  const parsed = parseHostConfig(agent, path18, text2, format);
   let out2 = text2;
   const edits = [];
   for (const [key, after] of wanted) {
     const before = hostConfigValueAt(parsed, key);
     if (sameValue(before, after)) continue;
-    out2 = setText(agent, path17, out2, format, key, after);
+    out2 = setText(agent, path18, out2, format, key, after);
     edits.push({ path: key.join("."), before, after });
   }
   return { text: out2, format, edits };
 }
-function editHostConfigText(agent, path17, text2, format, wanted) {
-  return applyEdits(agent, path17, text2, format, wanted);
+function editHostConfigText(agent, path18, text2, format, wanted) {
+  return applyEdits(agent, path18, text2, format, wanted);
 }
 
 // src/core/ops/detect-v1.ts
 var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var keyPath = (...parts) => parts.join(".");
-var finding = (file, path17, reason) => ({ file, path: path17, reason });
+var finding = (file, path18, reason) => ({ file, path: path18, reason });
 function stripJsonc(text2) {
   let out2 = "";
   let inStr = false;
@@ -7956,7 +8053,7 @@ function isV2McpTable(v) {
   const first = Array.isArray(v[MCP_ARGS_FIELD]) ? v[MCP_ARGS_FIELD][0] : void 0;
   if (typeof first !== "string") return false;
   let at = -1;
-  for (const sep3 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep3));
+  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, first.lastIndexOf(sep4));
   return first.slice(at + 1) === SERVER_ENTRY_FILE;
 }
 var listOf = (v) => Array.isArray(v) ? v : [];
@@ -7987,7 +8084,7 @@ function flatCommands(events2, prefix) {
   return out2;
 }
 var isV1Hook = (cmd) => cmd.includes(SERVER_KEY) && (V1_SCRIPT_NAMES.some((name) => cmd.includes(name)) || cmd.includes(V1_HOOK_COMMAND));
-var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep3) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep3) + sep3 + name)));
+var isCodexScript = (cmd) => V1_PATH_SEPS.some((sep4) => V1_CODEX_SCRIPT_NAMES.some((name) => cmd.includes(V1_CODEX_HOOKS_DIR.join(sep4) + sep4 + name)));
 function dataDir(dir, reason, out2) {
   if (existsSync6(dir)) out2.push(finding(dir, "", reason));
 }
@@ -8064,7 +8161,7 @@ function scanVscode(agentHome, project, out2) {
 }
 function jsonFiles(dir) {
   try {
-    return readdirSync3(dir).filter((name) => name.endsWith(KIRO_AGENT_FILE_EXT)).sort();
+    return readdirSync4(dir).filter((name) => name.endsWith(KIRO_AGENT_FILE_EXT)).sort();
   } catch {
     return [];
   }
@@ -8203,8 +8300,8 @@ function detectV1(agent, home, scope = {}) {
 }
 
 // src/core/ops/plugin-root.ts
-import { existsSync as existsSync7, readdirSync as readdirSync4, readFileSync as readFileSync4, realpathSync as realpathSync3 } from "node:fs";
-import { dirname as dirname6, isAbsolute as isAbsolute2, join as join9, sep as sep2 } from "node:path";
+import { existsSync as existsSync7, readdirSync as readdirSync5, readFileSync as readFileSync4, realpathSync as realpathSync4 } from "node:fs";
+import { dirname as dirname6, isAbsolute as isAbsolute3, join as join9, sep as sep3 } from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var parseOrNull = (text2) => {
   try {
@@ -8259,8 +8356,8 @@ function liveClaudeInstall(claudeDir, project) {
 }
 
 // src/setup/pi-gate.ts
-import { existsSync as existsSync8, readFileSync as readFileSync5, realpathSync as realpathSync4 } from "node:fs";
-import path5 from "node:path";
+import { existsSync as existsSync8, readFileSync as readFileSync5, realpathSync as realpathSync5 } from "node:fs";
+import path6 from "node:path";
 var OWN_FILE = "pi/index.js";
 var EXTENSIONS_KEY = "extensions";
 var PROJECT_DIR = ".pi";
@@ -8277,9 +8374,9 @@ function load(file) {
 }
 var real = (p3) => {
   try {
-    return realpathSync4(p3);
+    return realpathSync5(p3);
   } catch {
-    return path5.resolve(p3);
+    return path6.resolve(p3);
   }
 };
 function sourceName(source) {
@@ -8292,7 +8389,7 @@ function sourceName(source) {
 }
 function isOwn(source, pkgDir, base) {
   if (typeof source !== "string") return false;
-  return real(path5.resolve(base, source)) === real(pkgDir) || sourceName(source) === SERVER_KEY;
+  return real(path6.resolve(base, source)) === real(pkgDir) || sourceName(source) === SERVER_KEY;
 }
 function ownEntries(src, pkgDir) {
   const list3 = hostConfigValueAt(src.doc, [PI_PACKAGES_KEY]);
@@ -8300,21 +8397,21 @@ function ownEntries(src, pkgDir) {
   const out2 = [];
   for (const e of list3) {
     const obj = typeof e === "object" && e !== null && !Array.isArray(e) ? e : void 0;
-    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir, path5.dirname(src.file))) continue;
+    if (!isOwn(obj ? obj[PI_PACKAGE_SOURCE_KEY] : e, pkgDir, path6.dirname(src.file))) continue;
     const ext = obj?.[EXTENSIONS_KEY];
     out2.push({ source: src, patterns: Array.isArray(ext) ? ext.filter((x2) => typeof x2 === "string") : void 0 });
   }
   return out2;
 }
 function matchesAny(patterns, pkgDir) {
-  const abs = path5.join(pkgDir, OWN_FILE).split(path5.sep).join("/");
+  const abs = path6.join(pkgDir, OWN_FILE).split(path6.sep).join("/");
   return patterns.some((p3) => {
     const g2 = p3.startsWith("./") ? p3.slice(2) : p3;
-    return [OWN_FILE, path5.posix.basename(OWN_FILE), abs].some((c3) => path5.posix.matchesGlob(c3, g2));
+    return [OWN_FILE, path6.posix.basename(OWN_FILE), abs].some((c3) => path6.posix.matchesGlob(c3, g2));
   });
 }
 var exactAny = (patterns, pkgDir) => {
-  const abs = path5.join(pkgDir, OWN_FILE).split(path5.sep).join("/");
+  const abs = path6.join(pkgDir, OWN_FILE).split(path6.sep).join("/");
   return patterns.some((p3) => {
     const g2 = p3.startsWith("./") ? p3.slice(2) : p3;
     return g2 === OWN_FILE || g2 === abs;
@@ -8331,31 +8428,31 @@ function loads(patterns, pkgDir) {
   return on;
 }
 function projectTrusted(agentDir, userDoc, cwd) {
-  const trust = load(path5.join(agentDir, TRUST_FILE));
+  const trust = load(path6.join(agentDir, TRUST_FILE));
   const entries = /* @__PURE__ */ new Map();
   if (trust && typeof trust.doc === "object" && trust.doc !== null) for (const [k, v] of Object.entries(trust.doc)) entries.set(real(k), v);
   let dir = real(cwd);
   for (; ; ) {
     const v = entries.get(dir);
     if (v === true || v === false) return v;
-    const up = path5.dirname(dir);
+    const up = path6.dirname(dir);
     if (up === dir) break;
     dir = up;
   }
   return hostConfigValueAt(userDoc, ["defaultProjectTrust"]) === ALWAYS;
 }
-var piUserSettings = (env, home) => path5.join(piAgentDirOf(env, home), SETTINGS_FILE);
+var piUserSettings = (env, home) => path6.join(piAgentDirOf(env, home), SETTINGS_FILE);
 function piInstalledIn(env, home, pkgDir, cwd) {
   const agentDir = piAgentDirOf(env, home);
-  const user = load(path5.join(agentDir, SETTINGS_FILE));
-  const project = load(path5.join(cwd, PROJECT_DIR, SETTINGS_FILE));
+  const user = load(path6.join(agentDir, SETTINGS_FILE));
+  const project = load(path6.join(cwd, PROJECT_DIR, SETTINGS_FILE));
   if (project && projectTrusted(agentDir, user?.doc, cwd) && ownEntries(project, pkgDir).length > 0) return project.file;
   return user && ownEntries(user, pkgDir).length > 0 ? user.file : void 0;
 }
 function piSettingsGate(env, home, pkgDir, cwd) {
   const agentDir = piAgentDirOf(env, home);
-  const user = load(path5.join(agentDir, SETTINGS_FILE));
-  const project = load(path5.join(cwd, PROJECT_DIR, SETTINGS_FILE));
+  const user = load(path6.join(agentDir, SETTINGS_FILE));
+  const project = load(path6.join(cwd, PROJECT_DIR, SETTINGS_FILE));
   const projectOwn = project && projectTrusted(agentDir, user?.doc, cwd) ? ownEntries(project, pkgDir) : [];
   const effective = projectOwn.length ? projectOwn : user ? ownEntries(user, pkgDir) : [];
   if (effective.some((e2) => e2.patterns === void 0 || loads(e2.patterns, pkgDir))) return void 0;
@@ -8365,8 +8462,16 @@ function piSettingsGate(env, home, pkgDir, cwd) {
 }
 
 // src/core/ops/doctor-env.ts
-import { existsSync as existsSync9, readFileSync as readFileSync6, realpathSync as realpathSync5 } from "node:fs";
-import { isAbsolute as isAbsolute3, join as join10, relative as relative2 } from "node:path";
+import { existsSync as existsSync9, readFileSync as readFileSync6, realpathSync as realpathSync6 } from "node:fs";
+import { isAbsolute as isAbsolute4, join as join10, relative as relative2 } from "node:path";
+function bundleVersion(bundleDir) {
+  try {
+    const v = JSON.parse(readFileSync6(join10(bundleDir, D1_PACKAGE_FILE), "utf8")).version;
+    return typeof v === "string" && v !== "" ? v : void 0;
+  } catch {
+    return void 0;
+  }
+}
 function channelOf(version) {
   const at = version.indexOf(D1_PRERELEASE_SEP);
   if (at < 0) return D1_DEFAULT_TAG;
@@ -8485,7 +8590,7 @@ function composeMatcher(row, event) {
 }
 var lastSegment = (p3) => {
   let at = -1;
-  for (const sep3 of V1_PATH_SEPS) at = Math.max(at, p3.lastIndexOf(sep3));
+  for (const sep4 of V1_PATH_SEPS) at = Math.max(at, p3.lastIndexOf(sep4));
   return p3.slice(at + 1);
 };
 var CODEX_PLUGIN_KEY = `${SERVER_KEY}@${SERVER_KEY}`;
@@ -8569,7 +8674,7 @@ function opencodeDirPlugins(dirs) {
     const pdir = join12(dir, OPENCODE_PLUGINS_DIR);
     let names;
     try {
-      names = readdirSync5(pdir);
+      names = readdirSync6(pdir);
     } catch {
       continue;
     }
@@ -8590,7 +8695,7 @@ function opencodeDirPlugins(dirs) {
         const loads2 = lits.some((p3) => {
           if (isModule(p3)) return packageResolves(dirname7(f2));
           const bare = p3.startsWith(FILE_URL_PREFIX) ? p3.slice(FILE_URL_PREFIX.length) : p3;
-          return existsSync11(isAbsolute4(bare) ? bare : resolve5(dirname7(f2), bare));
+          return existsSync11(isAbsolute5(bare) ? bare : resolve5(dirname7(f2), bare));
         });
         out2.push({ file: f2, loads: loads2 });
       }
@@ -8615,9 +8720,55 @@ function formUrl(title, summary) {
   return full.length < ISSUE_URL_MAX ? full : base;
 }
 
+// src/core/ops/verify-sums.ts
+import { createHash } from "node:crypto";
+import { lstatSync as lstatSync5, readdirSync as readdirSync7, readFileSync as readFileSync10 } from "node:fs";
+import { join as join14 } from "node:path";
+function mismatch() {
+  return new CtxError("BUNDLE_HASH_MISMATCH");
+}
+function parseSums(text2) {
+  const lines = text2.split(SUMS_LINE_END);
+  if (lines[lines.length - 1] === "") lines.pop();
+  const sums = /* @__PURE__ */ new Map();
+  for (const line of lines) {
+    const at = line.indexOf(SUMS_LINE_SEP);
+    if (at < 0) throw mismatch();
+    const rel = line.slice(at + SUMS_LINE_SEP.length);
+    if (rel === "" || sums.has(rel)) throw mismatch();
+    sums.set(rel, line.slice(0, at));
+  }
+  return sums;
+}
+function walk(dir, prefix, out2) {
+  for (const entry2 of readdirSync7(dir, { withFileTypes: true })) {
+    const rel = prefix === "" ? entry2.name : prefix + "/" + entry2.name;
+    if (prefix === "" && (entry2.name === GIT_DIR_NAME || entry2.name === RELEASE_SUMS_FILE)) continue;
+    const abs = join14(dir, entry2.name);
+    if (entry2.isDirectory()) walk(abs, rel, out2);
+    else if (entry2.isFile()) out2.set(rel, abs);
+    else throw mismatch();
+  }
+}
+function verifySums(dir) {
+  const sumsPath = join14(dir, RELEASE_SUMS_FILE);
+  const sumsStat = lstatSync5(sumsPath, { throwIfNoEntry: false });
+  if (sumsStat === void 0 || !sumsStat.isFile()) throw mismatch();
+  const sums = parseSums(readFileSync10(sumsPath, "utf8"));
+  const files = /* @__PURE__ */ new Map();
+  walk(dir, "", files);
+  if (files.size !== sums.size) throw mismatch();
+  for (const [rel, abs] of files) {
+    const want = sums.get(rel);
+    if (want === void 0) throw mismatch();
+    const got = createHash(SUMS_HASH_ALGORITHM).update(readFileSync10(abs)).digest(HASH_ENCODING);
+    if (got !== want) throw mismatch();
+  }
+}
+
 // src/setup/registry.ts
-import { existsSync as existsSync13, realpathSync as realpathSync7 } from "node:fs";
-import path6 from "node:path";
+import { existsSync as existsSync13, readFileSync as readFileSync11, realpathSync as realpathSync8 } from "node:fs";
+import path7 from "node:path";
 
 // src/setup/hook-shapes.ts
 var MS_PER_SECOND = 1e3;
@@ -8704,11 +8855,11 @@ var OPENCODE_HOME_SEGS = AGENT_HOME_DIR.opencode;
 function agentPath(ctx, id, rel) {
   const segs = typeof rel === "string" ? rel.split("/") : [...rel];
   const codexHome = ctx.env[CODEX_HOME_ENV2];
-  if (id === "codex" && segs[0] === CODEX_DIR && codexHome !== void 0 && codexHome !== "") return path6.join(codexHome, ...segs.slice(1));
-  if (id === "copilot-cli" && segs[0] === COPILOT_DIR) return path6.join(copilotDirOf(ctx.env, ctx.home), ...segs.slice(1));
-  if (id === "kiro" && segs[0] === KIRO_DIR) return path6.join(kiroDirOf(ctx.env, ctx.home), ...segs.slice(1));
-  if (id === "opencode" && segs[0] === OPENCODE_HOME_SEGS[0] && segs[1] === OPENCODE_HOME_SEGS[1]) return path6.join(opencodeDirOf(ctx.env, ctx.home), ...segs.slice(2));
-  return path6.join(ctx.home, ...segs);
+  if (id === "codex" && segs[0] === CODEX_DIR && codexHome !== void 0 && codexHome !== "") return path7.join(codexHome, ...segs.slice(1));
+  if (id === "copilot-cli" && segs[0] === COPILOT_DIR) return path7.join(copilotDirOf(ctx.env, ctx.home), ...segs.slice(1));
+  if (id === "kiro" && segs[0] === KIRO_DIR) return path7.join(kiroDirOf(ctx.env, ctx.home), ...segs.slice(1));
+  if (id === "opencode" && segs[0] === OPENCODE_HOME_SEGS[0] && segs[1] === OPENCODE_HOME_SEGS[1]) return path7.join(opencodeDirOf(ctx.env, ctx.home), ...segs.slice(2));
+  return path7.join(ctx.home, ...segs);
 }
 function renderSkill(text2, prefix) {
   const prefixes = typeof prefix === "string" ? [prefix] : prefix;
@@ -8739,7 +8890,7 @@ function extensionPlugin(bin, id) {
 }
 var NATIVE_PLUGIN = {
   // D-1427-CODEX-PLUGIN-SCOPE-1: scoped to our marketplace, the list does not wait on every other marketplace (codex 0.156.1+).
-  codex: { bin: "codex", args: ["plugin", "list", "--json", "--marketplace", PLUGIN_MARKETPLACE_NAME], plugin: PLUGIN_ID, hooksVia: ".codex-plugin", skillsVia: path6.join("codex", SKILLS_DIR_NAME), format: "codex-json", hookTrust: true },
+  codex: { bin: "codex", args: ["plugin", "list", "--json", "--marketplace", PLUGIN_MARKETPLACE_NAME], plugin: PLUGIN_ID, hooksVia: ".codex-plugin", skillsVia: path7.join("codex", SKILLS_DIR_NAME), format: "codex-json", hookTrust: true },
   qwen: extensionPlugin("qwen", "qwen"),
   gemini: extensionPlugin("gemini", "gemini"),
   // D-R44-ZCODE-NATIVE-1 (host audit zcode-1/2): `zcode plugins install context-mode@context-mode` lists as JSON; ZCode loads
@@ -8756,7 +8907,7 @@ var NATIVE_PLUGIN = {
 };
 var CELLAR_SEGMENT = "/Cellar/";
 var NODE_BIN = ["bin", "node"];
-var REAL_FS = { exists: existsSync13, real: (p3) => realpathSync7.native(p3) };
+var REAL_FS = { exists: existsSync13, real: (p3) => realpathSync8.native(p3) };
 function stableNodePath(execPath, fs2 = REAL_FS) {
   const at = execPath.indexOf(CELLAR_SEGMENT);
   if (at < 0) return execPath;
@@ -8774,7 +8925,7 @@ function stableNodePath(execPath, fs2 = REAL_FS) {
 var BARE_NODE_ON_WINDOWS = ["codex", "qwen", "copilot-cli", "vscode"];
 var SETUP_NODE = stableNodePath(process.execPath);
 function serverCmd(ctx, id) {
-  return [SETUP_NODE, path6.join(ctx.pkgDir, SERVER_BUNDLE), AGENT_FLAG, id];
+  return [SETUP_NODE, path7.join(ctx.pkgDir, SERVER_BUNDLE), AGENT_FLAG, id];
 }
 function hookCommandString(row) {
   const [node, file, flag, id] = row.hookCommand ?? [];
@@ -8812,13 +8963,18 @@ function configFor(ctx, id) {
   }
   return void 0;
 }
-var opencodeJson = (ctx) => path6.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE);
+var opencodeJson = (ctx) => path7.join(opencodeDirOf(ctx.env, ctx.home), OPENCODE_BASE_CONFIG_FILE);
 var opencodeFile = (ctx) => opencodeConfigFile(opencodeJson(ctx));
 function cliFor(ctx, id) {
   const s = serverCmd(ctx, id);
   switch (id) {
     case "claude-code":
-      return { bin: "claude", install: [["plugin", "marketplace", "add", ctx.pkgDir], ["plugin", "install", PLUGIN_ID]], remove: [["plugin", "uninstall", PLUGIN_ID]] };
+      return {
+        bin: "claude",
+        install: [["plugin", "marketplace", "add", ctx.pkgDir], ["plugin", "install", PLUGIN_ID]],
+        remove: [["plugin", "uninstall", PLUGIN_ID]],
+        undoOf: (args) => args[1] === "marketplace" ? claudeMarketplaceUndo(ctx) : void 0
+      };
     // D-INST-1: `extensions install <dir>` waits on a trust prompt even with --consent; `link` does not (ADR-0019 section 3).
     // Qwen has no consent flag, so its risk prompt gets `y` on stdin.
     case "gemini":
@@ -8836,9 +8992,40 @@ function cliFor(ctx, id) {
       return void 0;
   }
 }
+function claudeMarketplaceUndo(ctx) {
+  const dir = claudeDirOf(ctx.env, ctx.home);
+  const read = (file) => {
+    if (!existsSync13(file)) return void 0;
+    try {
+      const v = JSON.parse(readFileSync11(file, "utf8"));
+      return v !== null && typeof v === "object" ? v : null;
+    } catch {
+      return null;
+    }
+  };
+  const settings2 = read(path7.join(dir, SETTINGS_FILE));
+  const known = read(path7.join(dir, HOST_PLUGINS_DIR_NAME, KNOWN_MARKETPLACES_FILE));
+  if (settings2 === null || known === null) return void 0;
+  const extra = settings2?.[CLAUDE_MARKETPLACES_KEY];
+  const had = extra?.[PLUGIN_MARKETPLACE_NAME] ?? known?.[PLUGIN_MARKETPLACE_NAME];
+  if (had === void 0) return ["plugin", "marketplace", "remove", PLUGIN_MARKETPLACE_NAME];
+  const src = had?.source ?? {};
+  if (src.ref !== void 0 || src.source === "github" && src.path !== void 0) return void 0;
+  const arg = src.source === "directory" || src.source === "file" ? src.path : src.source === "github" ? src.repo : src.source === "git" || src.source === "url" ? src.url : void 0;
+  if (typeof arg !== "string" || arg === "") return void 0;
+  const real2 = (p3) => {
+    try {
+      return realpathSync8(p3);
+    } catch {
+      return p3;
+    }
+  };
+  if (arg === ctx.pkgDir || real2(arg) === real2(ctx.pkgDir)) return void 0;
+  return ["plugin", "marketplace", "add", arg];
+}
 function copyFor(ctx, id) {
   if (id !== "claude-code") return void 0;
-  const file = path6.join(claudeDirOf(ctx.env, ctx.home), HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE);
+  const file = path7.join(claudeDirOf(ctx.env, ctx.home), HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE);
   return {
     host: "Claude Code",
     bin: "claude",
@@ -8872,12 +9059,12 @@ function hookFilesFor(ctx, id) {
     case "copilot-cli":
       return [{ file: agentPath(ctx, id, [COPILOT_DIR, "hooks", "context-mode.json"]), mode: "rewrite" }];
     case "claude-code":
-      return [{ file: path6.join(claudeDirOf(ctx.env, home), "settings.json"), mode: "drop" }];
+      return [{ file: path7.join(claudeDirOf(ctx.env, home), "settings.json"), mode: "drop" }];
     case "gemini":
-      return [{ file: path6.join(geminiDirOf(ctx.env, home), "settings.json"), mode: "drop" }];
+      return [{ file: path7.join(geminiDirOf(ctx.env, home), "settings.json"), mode: "drop" }];
     // D-R38-GEMINI-HOME-1
     case "qwen":
-      return [{ file: path6.join(home, ".qwen", "settings.json"), mode: "drop" }];
+      return [{ file: path7.join(home, ".qwen", "settings.json"), mode: "drop" }];
     default:
       return [];
   }
@@ -8888,7 +9075,7 @@ function hookInstallFor(ctx, row, command) {
     const shape = HOOK_SHAPES[row.id];
     if (!shape) throw new Error(`setup: ${row.id} has a home-file hook channel and no hook shape`);
     const file = agentPath(ctx, row.id, ch.path);
-    if (row.id === "codex") return { kind: "file", file, shape: shape(row, command), command, trust: path6.join(path6.dirname(file), CODEX_CONFIG_FILE) };
+    if (row.id === "codex") return { kind: "file", file, shape: shape(row, command), command, trust: path7.join(path7.dirname(file), CODEX_CONFIG_FILE) };
     return { kind: "file", file, shape: shape(row, command), command };
   }
   if (row.id === "opencode") {
@@ -8914,11 +9101,11 @@ function skillInstallFor(ctx, row) {
   const ch = row.skillChannel;
   if (ch.kind === "package") return { kind: "package", via: ch.path };
   const dir = agentPath(ctx, row.id, ch.path);
-  const src = path6.join(ctx.pkgDir, bareSkillDir());
+  const src = path7.join(ctx.pkgDir, bareSkillDir());
   return { kind: "dir", dir, prefixes: skillDirPrefixes(ch.path), files: COMMAND_SKILLS.map((name) => ({
     name,
-    src: path6.join(src, name, SKILL_FILE),
-    file: path6.join(dir, name, SKILL_FILE)
+    src: path7.join(src, name, SKILL_FILE),
+    file: path7.join(dir, name, SKILL_FILE)
   })) };
 }
 function buildRegistry(ctx) {
@@ -8926,7 +9113,7 @@ function buildRegistry(ctx) {
     const id = row.id;
     const config = configFor(ctx, id);
     const hookFiles = hookFilesFor(ctx, id);
-    const runCommand2 = [SETUP_NODE, path6.join(ctx.pkgDir, HOOK_BUNDLE), AGENT_FLAG, id];
+    const runCommand2 = [SETUP_NODE, path7.join(ctx.pkgDir, HOOK_BUNDLE), AGENT_FLAG, id];
     const bareNode = BARE_NODE_ON_WINDOWS.includes(id) && (ctx.platform ?? process.platform) === "win32";
     const hookCommand = bareNode ? [HOST_NODE_COMMAND, ...runCommand2.slice(1)] : runCommand2;
     const command = `${bareNode ? HOST_NODE_COMMAND : `"${hookCommand[0]}"`} "${hookCommand[1]}" ${AGENT_FLAG} ${id}`;
@@ -8956,7 +9143,7 @@ function buildRegistry(ctx) {
       hookInstall,
       skillInstall,
       hookRunCommand: runCommand2,
-      allowedWrites: [...new Set(writes.map((f2) => path6.resolve(f2)))],
+      allowedWrites: [...new Set(writes.map((f2) => path7.resolve(f2)))],
       goldenPayload: golden(row, ctx.home)
     };
     if (copilotSettings) out2.copilotSettings = copilotSettings;
@@ -8969,15 +9156,15 @@ function buildRegistry(ctx) {
   });
 }
 function assertWritable(row, file) {
-  const abs = path6.resolve(file);
-  if (INSTRUCTION_FILES.includes(path6.basename(abs)) || !row.allowedWrites.includes(abs)) {
+  const abs = path7.resolve(file);
+  if (INSTRUCTION_FILES.includes(path7.basename(abs)) || !row.allowedWrites.includes(abs)) {
     throw new Error(`setup: write to ${abs} is not allowed for ${row.id}`);
   }
 }
 
 // src/setup/gemini-gate.ts
-import { existsSync as existsSync14, readFileSync as readFileSync10 } from "node:fs";
-import path7 from "node:path";
+import { existsSync as existsSync14, readFileSync as readFileSync12 } from "node:fs";
+import path8 from "node:path";
 var GEMINI_DIR = ".gemini";
 var SETTINGS_FILE2 = "settings.json";
 var SYSTEM_PATH_ENV = "GEMINI_CLI_SYSTEM_SETTINGS_PATH";
@@ -8993,33 +9180,70 @@ function systemSettingsPath(env) {
 }
 function systemDefaultsPath(env) {
   const set2 = env[SYSTEM_DEFAULTS_ENV];
-  return set2 ? set2 : path7.join(path7.dirname(systemSettingsPath(env)), SYSTEM_DEFAULTS_FILE);
+  return set2 ? set2 : path8.join(path8.dirname(systemSettingsPath(env)), SYSTEM_DEFAULTS_FILE);
 }
 function load2(file) {
   if (!existsSync14(file)) return void 0;
   try {
-    return { file, doc: parseHostConfig(OWN_AGENT, file, hostText(readFileSync10(file, "utf8")), "jsonc") };
+    return { file, doc: parseHostConfig(OWN_AGENT, file, hostText(readFileSync12(file, "utf8")), "jsonc") };
   } catch {
     return void 0;
   }
 }
+function userSettingsPath(env, home) {
+  return path8.join(geminiDirOf(env, home), SETTINGS_FILE2);
+}
 function sources(env, home, cwd) {
-  return [systemDefaultsPath(env), path7.join(geminiDirOf(env, home), SETTINGS_FILE2), path7.join(cwd, GEMINI_DIR, SETTINGS_FILE2), systemSettingsPath(env)].map(load2).filter((s) => s !== void 0);
+  return [systemDefaultsPath(env), userSettingsPath(env, home), path8.join(cwd, GEMINI_DIR, SETTINGS_FILE2), systemSettingsPath(env)].map(load2).filter((s) => s !== void 0);
+}
+function winner(srcs, key) {
+  let won;
+  for (const s of srcs) {
+    const value = hostConfigValueAt(s.doc, key);
+    if (typeof value === "boolean") won = { file: s.file, value };
+  }
+  return won;
+}
+var GEMINI_HOOKS_FROM = "0.21.0";
+function minorOf(version) {
+  const [major, minor] = version.split(".").map((p3) => Number.parseInt(p3, 10));
+  return Number.isInteger(major) && Number.isInteger(minor) ? [major, minor] : void 0;
+}
+function hookKeys(version) {
+  const v = version === void 0 ? void 0 : minorOf(version);
+  if (v === void 0 || v[0] > 0 || v[1] >= 28) return "hooksConfig";
+  if (v[1] >= 26) return "both";
+  if (v[1] >= 24) return "hooks";
+  if (v[1] >= 21) return "tools";
+  return void 0;
+}
+function geminiLoadsExtensionHooks(version) {
+  return hookKeys(version) !== void 0;
 }
 function ownHookEntry(entry2) {
   return typeof entry2 === "string" && entry2.includes(HOOK_BUNDLE) && entry2.includes(`${AGENT_FLAG} ${OWN_AGENT}`);
 }
-function geminiSettingsGate(env, home, cwd) {
+function geminiSettingsGate(env, home, cwd, version) {
   const srcs = sources(env, home, cwd);
-  for (const s of srcs) {
-    if (hostConfigValueAt(s.doc, ["admin", "extensions", "enabled"]) === false) {
-      return `${s.file}: admin.extensions.enabled is false, so gemini loads no extension and runs no context-mode hook; an administrator must change it`;
-    }
+  const admin = winner(srcs, ["admin", "extensions", "enabled"]);
+  if (admin?.value === false) {
+    return `${admin.file}: admin.extensions.enabled is false, so gemini loads no extension and runs no context-mode hook; an administrator must change it`;
   }
-  let winner;
-  for (const s of srcs) if (typeof hostConfigValueAt(s.doc, ["hooksConfig", "enabled"]) === "boolean") winner = s;
-  if (winner && hostConfigValueAt(winner.doc, ["hooksConfig", "enabled"]) === false) {
-    return `${winner.file}: hooksConfig.enabled is false, so gemini runs no hook; set it to true`;
+  const keys = hookKeys(version);
+  const tools = winner(srcs, ["tools", "enableHooks"]);
+  if (keys === "tools" && tools?.value !== true) {
+    return `${tools?.file ?? userSettingsPath(env, home)}: gemini ${version} runs hooks when tools.enableHooks is true; set it to true`;
+  }
+  if ((keys === "hooks" || keys === "both") && tools?.value === false) {
+    return `${tools.file}: gemini ${version} runs hooks when tools.enableHooks is true; set it to true`;
+  }
+  const hooks = keys === "hooks" ? winner(srcs, ["hooks", "enabled"]) : void 0;
+  if (keys === "hooks" && hooks?.value !== true) {
+    return `${hooks?.file ?? userSettingsPath(env, home)}: gemini ${version} runs hooks when hooks.enabled is true; set it to true`;
+  }
+  const hooksConfig = keys === "both" || keys === "hooksConfig" ? winner(srcs, ["hooksConfig", "enabled"]) : void 0;
+  if (hooksConfig?.value === false) {
+    return `${hooksConfig.file}: hooksConfig.enabled is false, so gemini runs no hook; set it to true`;
   }
   for (const s of srcs) {
     const off = hostConfigValueAt(s.doc, ["hooksConfig", "disabled"]);
@@ -9030,8 +9254,8 @@ function geminiSettingsGate(env, home, cwd) {
 }
 
 // src/setup/zcode-gate.ts
-import { existsSync as existsSync15, readFileSync as readFileSync11 } from "node:fs";
-import path8 from "node:path";
+import { existsSync as existsSync15, readFileSync as readFileSync13 } from "node:fs";
+import path9 from "node:path";
 var OWN_AGENT2 = "zcode";
 var EVENTS = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PermissionRequest", "PostToolUse", "PostToolUseFailure", "Stop"];
 var HOOK_TYPES = ["process", "command"];
@@ -9121,11 +9345,11 @@ function zcodeSchemaBad(doc) {
   );
 }
 function zcodeConfigGate(home) {
-  const file = path8.join(home, ".zcode", "cli", "config.json");
+  const file = path9.join(home, ".zcode", "cli", "config.json");
   if (!existsSync15(file)) return void 0;
   let doc;
   try {
-    doc = parseHostConfig(OWN_AGENT2, file, hostText(readFileSync11(file, "utf8")), "json");
+    doc = parseHostConfig(OWN_AGENT2, file, hostText(readFileSync13(file, "utf8")), "json");
   } catch {
     return void 0;
   }
@@ -9135,8 +9359,8 @@ function zcodeConfigGate(home) {
 }
 
 // src/setup/vscode-gate.ts
-import { existsSync as existsSync16, readFileSync as readFileSync12 } from "node:fs";
-import path9 from "node:path";
+import { existsSync as existsSync16, readFileSync as readFileSync14 } from "node:fs";
+import path10 from "node:path";
 var SETTINGS_FILE3 = "settings.json";
 var WORKSPACE_DIR = ".vscode";
 var USE_HOOKS_KEY = "chat.useHooks";
@@ -9146,14 +9370,14 @@ var MANAGED_KEYS = ["allowManagedHooksOnly", "strictPluginOnlyCustomization"];
 function load3(file) {
   if (!existsSync16(file)) return void 0;
   try {
-    return { file, doc: parseHostConfig("vscode", file, hostText(readFileSync12(file, "utf8")), "jsonc") };
+    return { file, doc: parseHostConfig("vscode", file, hostText(readFileSync14(file, "utf8")), "jsonc") };
   } catch {
     return void 0;
   }
 }
 function managedSettingsPath(env) {
   if (process.platform === "darwin") return "/Library/Application Support/GitHubCopilot/managed-settings.json";
-  if (process.platform === "win32") return path9.join(env.ProgramFiles || "C:\\Program Files", "GitHubCopilot", "managed-settings.json");
+  if (process.platform === "win32") return path10.join(env.ProgramFiles || "C:\\Program Files", "GitHubCopilot", "managed-settings.json");
   return "/etc/github-copilot/managed-settings.json";
 }
 function vscodeSettingsGate(env, home, cwd, managedFile = managedSettingsPath(env)) {
@@ -9165,7 +9389,7 @@ function vscodeSettingsGate(env, home, cwd, managedFile = managedSettingsPath(en
       }
     }
   }
-  const srcs = [path9.join(vscodeUserDirOf(env, home), SETTINGS_FILE3), path9.join(cwd, WORKSPACE_DIR, SETTINGS_FILE3)].map(load3).filter((s) => s !== void 0);
+  const srcs = [path10.join(vscodeUserDirOf(env, home), SETTINGS_FILE3), path10.join(cwd, WORKSPACE_DIR, SETTINGS_FILE3)].map(load3).filter((s) => s !== void 0);
   let hooks;
   let locations;
   for (const s of srcs) {
@@ -9186,22 +9410,22 @@ function vscodeSettingsGate(env, home, cwd, managedFile = managedSettingsPath(en
 }
 
 // src/setup/qwen-gate.ts
-import { existsSync as existsSync18, readFileSync as readFileSync14 } from "node:fs";
-import path12 from "node:path";
+import { existsSync as existsSync18, readFileSync as readFileSync16 } from "node:fs";
+import path13 from "node:path";
 
 // src/setup/print.ts
-import { readFileSync as readFileSync13 } from "node:fs";
+import { readFileSync as readFileSync15 } from "node:fs";
 
 // src/setup/codex-trust.ts
-import { createHash } from "node:crypto";
-import { existsSync as existsSync17, realpathSync as realpathSync8 } from "node:fs";
-import path11 from "node:path";
-import { spawn as spawn3, spawnSync as spawnSync3 } from "node:child_process";
+import { createHash as createHash2 } from "node:crypto";
+import { existsSync as existsSync17, realpathSync as realpathSync9 } from "node:fs";
+import path12 from "node:path";
+import { spawn as spawn3, spawnSync as spawnSync4 } from "node:child_process";
 
 // src/setup/spawn-bin.ts
-import { spawnSync as spawnSync2 } from "node:child_process";
-import { accessSync as accessSync2, constants as fsc, statSync as statSync3 } from "node:fs";
-import path10 from "node:path";
+import { spawnSync as spawnSync3 } from "node:child_process";
+import { accessSync as accessSync2, constants as fsc, statSync as statSync4 } from "node:fs";
+import path11 from "node:path";
 var WIN_EXT = ".COM;.EXE;.BAT;.CMD";
 var WIN_SHIM_EXTS = Object.freeze([".cmd", ".bat"]);
 var DEFAULT_COMSPEC = "cmd.exe";
@@ -9212,13 +9436,13 @@ function whichBin(bin, env, platform = process.platform) {
   const get = (k) => envGet(env, k);
   const win = platform === "win32";
   const exts = win ? (get("PATHEXT") || WIN_EXT).split(";").filter(Boolean) : [""];
-  const names = win && path10.extname(bin) ? [bin] : exts.map((e) => bin + e.toLowerCase());
+  const names = win && path11.extname(bin) ? [bin] : exts.map((e) => bin + e.toLowerCase());
   for (const dir of pathEntries(get("PATH") ?? "", platform)) {
     for (const n3 of names) {
-      const f2 = path10.join(dir, n3);
+      const f2 = path11.join(dir, n3);
       try {
         accessSync2(f2, fsc.X_OK);
-        if (statSync3(f2).isFile()) return f2;
+        if (statSync4(f2).isFile()) return f2;
       } catch {
       }
     }
@@ -9256,7 +9480,7 @@ function winCmdLine(file, args, env = {}) {
   return `"${[file, ...args].map(q).join(" ")}"`;
 }
 function spawnForm(file, args, env, platform = process.platform) {
-  if (platform === "win32" && WIN_SHIM_EXTS.includes(path10.extname(file).toLowerCase())) {
+  if (platform === "win32" && WIN_SHIM_EXTS.includes(path11.extname(file).toLowerCase())) {
     return { command: envGet(env, "COMSPEC") || DEFAULT_COMSPEC, args: ["/d", "/v:off", "/s", "/c", winCmdLine(file, args, env)], windowsVerbatimArguments: true };
   }
   return { command: file, args, windowsVerbatimArguments: false };
@@ -9269,7 +9493,7 @@ function spawnShim(file, args, env, opts, platform = process.platform) {
     const error = e instanceof Error ? e : new Error(String(e));
     return { pid: 0, output: [null, "", error.message], stdout: "", stderr: error.message, status: null, signal: null, error };
   }
-  return spawnSync2(f2.command, f2.args, { ...opts, env, windowsVerbatimArguments: f2.windowsVerbatimArguments, windowsHide: true });
+  return spawnSync3(f2.command, f2.args, { ...opts, env, windowsVerbatimArguments: f2.windowsVerbatimArguments, windowsHide: true });
 }
 
 // src/setup/codex-trust.ts
@@ -9293,13 +9517,13 @@ function snake(name) {
   return out2;
 }
 function realFile(file) {
-  let dir = path11.resolve(file);
+  let dir = path12.resolve(file);
   const rest = [];
-  while (!existsSync17(dir) && path11.dirname(dir) !== dir) {
-    rest.unshift(path11.basename(dir));
-    dir = path11.dirname(dir);
+  while (!existsSync17(dir) && path12.dirname(dir) !== dir) {
+    rest.unshift(path12.basename(dir));
+    dir = path12.dirname(dir);
   }
-  return path11.join(realpathSync8(dir), ...rest);
+  return path12.join(realpathSync9(dir), ...rest);
 }
 var ASK_TIMEOUT_MS = 1e4;
 var ASK_TRIES = 3;
@@ -9328,10 +9552,10 @@ function askCodexHome(env) {
   return void 0;
 }
 function sameDir(a2, b3, platform = process.platform) {
-  if (platform !== "win32") return path11.posix.normalize(a2) === path11.posix.normalize(b3);
+  if (platform !== "win32") return path12.posix.normalize(a2) === path12.posix.normalize(b3);
   const norm = (p3) => {
     const bare = p3.startsWith(WIN_VERBATIM_PREFIX) ? p3.slice(WIN_VERBATIM_PREFIX.length) : p3;
-    const n3 = path11.win32.normalize(bare).toLowerCase();
+    const n3 = path12.win32.normalize(bare).toLowerCase();
     return n3.length > 3 && n3.endsWith("\\") ? n3.slice(0, -1) : n3;
   };
   return norm(a2) === norm(b3);
@@ -9342,9 +9566,9 @@ function codexKeyDir(o2, platform = process.platform) {
 function codexTrustEntries(hooksFile, doc, command, env) {
   const out2 = [];
   if (!isObj3(doc) || !isObj3(doc.hooks)) return out2;
-  const abs = path11.resolve(hooksFile);
-  const dir = codexKeyDir({ dir: path11.dirname(abs), asked: env ? askCodexHome(env) : void 0, real: env && !env.CODEX_HOME ? (p3) => path11.resolve(p3) : realFile });
-  const real2 = (dir.startsWith(WIN_VERBATIM_PREFIX) ? path11.win32 : path11).join(dir, path11.basename(abs));
+  const abs = path12.resolve(hooksFile);
+  const dir = codexKeyDir({ dir: path12.dirname(abs), asked: env ? askCodexHome(env) : void 0, real: env && !env.CODEX_HOME ? (p3) => path12.resolve(p3) : realFile });
+  const real2 = (dir.startsWith(WIN_VERBATIM_PREFIX) ? path12.win32 : path12).join(dir, path12.basename(abs));
   for (const [event, groups] of Object.entries(doc.hooks)) {
     if (!Array.isArray(groups)) continue;
     groups.forEach((g2, gi) => {
@@ -9353,7 +9577,7 @@ function codexTrustEntries(hooksFile, doc, command, env) {
         if (!isObj3(h2) || h2.command !== command) return;
         const id = { event_name: snake(event), hooks: [{ ...h2, async: false }] };
         if (g2.matcher !== void 0) id.matcher = g2.matcher;
-        const hash = HASH_PREFIX + createHash("sha256").update(JSON.stringify(sortKeys(id))).digest("hex");
+        const hash = HASH_PREFIX + createHash2("sha256").update(JSON.stringify(sortKeys(id))).digest("hex");
         out2.push([[...TRUST_KEY, `${real2}:${snake(event)}:${gi}:${hi}`], { [HASH_FIELD]: hash }]);
       });
     });
@@ -9461,7 +9685,7 @@ function askPluginHooks(env, pluginId, cwd) {
 function stopTree(pid, kill) {
   if (process.platform === "win32" && pid !== void 0) {
     try {
-      spawnSync3("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5e3 });
+      spawnSync4("taskkill", ["/pid", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 5e3 });
     } catch {
     }
   }
@@ -9527,7 +9751,7 @@ function printPlan(row, env) {
   else if (h2.kind === "plugin-list") steps.push({ kind: "hook", file: h2.file, block: JSON.stringify({ [h2.key[0]]: [h2.entry] }, null, 2) + "\n" });
   const sk = row.skillInstall;
   if (sk.kind === "dir") {
-    for (const f2 of sk.files) steps.push({ kind: "skill", file: f2.file, block: renderSkill(readFileSync13(f2.src, "utf8"), sk.prefixes) });
+    for (const f2 of sk.files) steps.push({ kind: "skill", file: f2.file, block: renderSkill(readFileSync15(f2.src, "utf8"), sk.prefixes) });
   }
   return { agent: row.id, steps, verify: `context-mode doctor --agents ${row.id}` };
 }
@@ -9573,56 +9797,72 @@ ${extra}${tail}`;
 var KEY = "disableAllHooks";
 var SETTINGS = "settings.json";
 var SYSTEM_ENV = "QWEN_CODE_SYSTEM_SETTINGS_PATH";
+var DEFAULTS_ENV = "QWEN_CODE_SYSTEM_DEFAULTS_PATH";
+var DEFAULTS_FILE = "system-defaults.json";
 var HOME_ENV = "QWEN_HOME";
 var DARWIN_SYSTEM = "/Library/Application Support/QwenCode/settings.json";
 var WIN_SYSTEM = "C:\\ProgramData\\qwen-code\\settings.json";
 var LINUX_SYSTEM = "/etc/qwen-code/settings.json";
 function settingsFiles(env, home, cwd, platform) {
   const sys = env[SYSTEM_ENV] || (platform === "darwin" ? DARWIN_SYSTEM : platform === "win32" ? WIN_SYSTEM : LINUX_SYSTEM);
-  return [sys, path12.join(qwenUserDir(env, home), SETTINGS), path12.join(cwd, ".qwen", SETTINGS)];
+  return [
+    ["defaults", env[DEFAULTS_ENV] || path13.join(path13.dirname(sys), DEFAULTS_FILE)],
+    ["user", path13.join(qwenUserDir(env, home), SETTINGS)],
+    ["project", path13.join(cwd, ".qwen", SETTINGS)],
+    ["system", sys]
+  ];
 }
-var qwenUserDir = (env, home) => env[HOME_ENV] || path12.join(home, ".qwen");
+var qwenUserDir = (env, home) => env[HOME_ENV] || path13.join(home, ".qwen");
 var MANIFEST = "qwen-extension.json";
 function qwenLinkGone(env, home, name, pkgDir) {
-  const file = path12.join(qwenUserDir(env, home), "extensions", name, ".qwen-extension-install.json");
+  const file = path13.join(qwenUserDir(env, home), "extensions", name, ".qwen-extension-install.json");
   let doc;
   try {
-    doc = JSON.parse(readFileSync14(file, "utf8"));
+    doc = JSON.parse(readFileSync16(file, "utf8"));
   } catch {
     return void 0;
   }
   const source = typeof doc === "object" && doc !== null && doc.type === "link" ? doc.source : void 0;
-  if (typeof source !== "string" || existsSync18(path12.join(source, MANIFEST))) return void 0;
-  const fix = `mkdir -p ${shellWord(source)} && cp ${shellWord(path12.join(pkgDir, MANIFEST))} ${shellWord(path12.join(source, MANIFEST))} && qwen extensions uninstall ${name} && context-mode setup`;
+  if (typeof source !== "string" || existsSync18(path13.join(source, MANIFEST))) return void 0;
+  const fix = `mkdir -p ${shellWord(source)} && cp ${shellWord(path13.join(pkgDir, MANIFEST))} ${shellWord(path13.join(source, MANIFEST))} && qwen extensions uninstall ${name} && context-mode setup`;
   return { file, source, fix };
 }
-function qwenHooksOff(env, home, cwd = process.cwd(), platform = process.platform) {
-  for (const file of settingsFiles(env, home, cwd, platform)) {
+var NATIVE_FIX = { user: "qwen hooks enable --all", project: "qwen hooks enable --all --scope workspace" };
+function hasHooksCommand(version) {
+  const [major, minor] = (version ?? "").split(".").map((p3) => Number.parseInt(p3, 10));
+  return Number.isInteger(major) && Number.isInteger(minor) && (major > 0 || minor >= 30);
+}
+function qwenHooksGate(env, home, cwd, version, platform = process.platform) {
+  let won;
+  for (const [scope, file] of settingsFiles(env, home, cwd, platform)) {
     if (!existsSync18(file)) continue;
     let value;
     try {
-      value = hostConfigValueAt(parseHostConfig("qwen", file, hostText(readFileSync14(file, "utf8")), "jsonc"), [KEY]);
+      value = hostConfigValueAt(parseHostConfig("qwen", file, hostText(readFileSync16(file, "utf8")), "jsonc"), [KEY]);
     } catch {
       continue;
     }
-    if (value === true) return `qwen runs no hook: "${KEY}" is true in ${file}; set it to false`;
+    if (typeof value === "boolean") won = { scope, file, value };
   }
-  return void 0;
+  if (!won?.value) return void 0;
+  const native = hasHooksCommand(version) ? NATIVE_FIX[won.scope] : void 0;
+  const fix = native ?? `set "${KEY}" to false in ${won.file}`;
+  return { detail: `qwen runs no hook: "${KEY}" is true in ${won.file}; ${native ? `run ${native}` : "set it to false"}`, fix };
 }
 
 // src/setup/copilot-hooks.ts
 import { spawn as spawn4 } from "node:child_process";
-import { realpathSync as realpathSync9 } from "node:fs";
-import path13 from "node:path";
+import { realpathSync as realpathSync10 } from "node:fs";
+import path14 from "node:path";
 var isObj4 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
 var ASK_TIMEOUT_MS2 = 15e3;
 var HEADER_END = "\r\n\r\n";
 var LENGTH_HEADER = "content-length";
 var USER_ORIGIN = "user";
 function canon(p3) {
-  let r2 = path13.resolve(p3);
+  let r2 = path14.resolve(p3);
   try {
-    r2 = realpathSync9(r2);
+    r2 = realpathSync10(r2);
   } catch {
   }
   return process.platform === "win32" ? r2.toLowerCase() : r2;
@@ -9631,10 +9871,10 @@ function copilotHooksFromReply(m3, file) {
   const out2 = [];
   if (!isObj4(m3) || !isObj4(m3.result) || !Array.isArray(m3.result.hooks)) return out2;
   const want = canon(file);
-  const base = path13.dirname(path13.dirname(path13.resolve(file)));
+  const base = path14.dirname(path14.dirname(path14.resolve(file)));
   for (const h2 of m3.result.hooks) {
     if (!isObj4(h2) || h2.origin !== USER_ORIGIN || typeof h2.source !== "string" || typeof h2.hookType !== "string" || typeof h2.enabled !== "boolean") continue;
-    if (canon(path13.isAbsolute(h2.source) ? h2.source : path13.join(base, h2.source)) !== want) continue;
+    if (canon(path14.isAbsolute(h2.source) ? h2.source : path14.join(base, h2.source)) !== want) continue;
     out2.push({ event: h2.hookType, source: h2.source, enabled: h2.enabled, ...typeof h2.disableKey === "string" ? { disableKey: h2.disableKey } : {} });
   }
   return out2;
@@ -9706,11 +9946,11 @@ function listCopilotHooks(env, file, cwd) {
 }
 
 // src/setup/engine.ts
-import { spawn as spawn5, spawnSync as spawnSync4 } from "node:child_process";
-import { createHash as createHash2 } from "node:crypto";
-import { closeSync as closeSync3, existsSync as existsSync19, mkdirSync as mkdirSync5, mkdtempSync, openSync as openSync3, readFileSync as readFileSync15, readSync as readSync3, readdirSync as readdirSync6, realpathSync as realpathSync10, rmSync as rmSync2, statSync as statSync4, writeFileSync as writeFileSync3 } from "node:fs";
+import { spawn as spawn5, spawnSync as spawnSync5 } from "node:child_process";
+import { createHash as createHash3 } from "node:crypto";
+import { closeSync as closeSync3, existsSync as existsSync19, linkSync as linkSync2, mkdirSync as mkdirSync5, mkdtempSync, openSync as openSync3, readFileSync as readFileSync17, readSync as readSync3, readdirSync as readdirSync8, realpathSync as realpathSync11, rmSync as rmSync2, statSync as statSync5, writeFileSync as writeFileSync3 } from "node:fs";
 import { tmpdir as tmpdir2 } from "node:os";
-import path14 from "node:path";
+import path15 from "node:path";
 
 // src/setup/hook-sample.ts
 var SAMPLE_FILE = "big.log";
@@ -9826,25 +10066,29 @@ function isNativeLauncher(head) {
   const body = lines.slice(1).filter((l) => l !== "" && !l.startsWith("#"));
   const last2 = body.pop()?.split(" ").filter(Boolean) ?? [];
   if (!body.every((l) => l.startsWith(EXPORT_WORD) && !SHELL_RUNS.some((s) => l.includes(s)))) return false;
-  if (last2.length !== 3 || last2[0] !== EXEC_WORD || last2[2] !== ALL_ARGS || !path14.posix.isAbsolute(last2[1])) return false;
+  if (last2.length !== 3 || last2[0] !== EXEC_WORD || last2[2] !== ALL_ARGS || !path15.posix.isAbsolute(last2[1])) return false;
   try {
-    return statSync4(last2[1]).isFile() && hasNativeMagic(fileHead(realpathSync10(last2[1]), 4));
+    return statSync5(last2[1]).isFile() && hasNativeMagic(fileHead(realpathSync11(last2[1]), 4));
   } catch {
     return false;
   }
 }
-function owningPackage(dir) {
-  for (let d = dir; ; d = path14.dirname(d)) {
-    const f2 = path14.join(d, "package.json");
+function owningPackageJson(dir) {
+  for (let d = dir; ; d = path15.dirname(d)) {
+    const f2 = path15.join(d, "package.json");
     if (existsSync19(f2)) {
       try {
-        return String(JSON.parse(hostText(readFileSync15(f2, "utf8"))).name);
+        return JSON.parse(hostText(readFileSync17(f2, "utf8"))) ?? void 0;
       } catch {
         return void 0;
       }
     }
-    if (path14.dirname(d) === d) return void 0;
+    if (path15.dirname(d) === d) return void 0;
   }
+}
+function owningPackage(dir) {
+  const pkg = owningPackageJson(dir);
+  return pkg === void 0 ? void 0 : String(pkg.name);
 }
 function hostBin(bin, env, platform = process.platform) {
   const real2 = REAL_HOST[bin];
@@ -9853,11 +10097,11 @@ function hostBin(bin, env, platform = process.platform) {
   const shims = [];
   for (const dir of pathEntries(get("PATH") ?? "", platform)) {
     const own2 = which(bin, { PATH: dir, ...get("PATHEXT") ? { PATHEXT: get("PATHEXT") } : {} }, platform);
-    for (const f2 of [own2, ...real2.extra.map((p3) => path14.join(dir, ...p3))]) {
-      if (!f2 || !existsSync19(f2) || !statSync4(f2).isFile()) continue;
-      const file = realpathSync10(f2);
+    for (const f2 of [own2, ...real2.extra.map((p3) => path15.join(dir, ...p3))]) {
+      if (!f2 || !existsSync19(f2) || !statSync5(f2).isFile()) continue;
+      const file = realpathSync11(f2);
       const head = fileHead(file, LAUNCHER_MAX_BYTES + 1);
-      if (hasNativeMagic(head) || owningPackage(path14.dirname(file)) === real2.pkg || platform !== "win32" && isNativeLauncher(head)) return { file: f2, shims };
+      if (hasNativeMagic(head) || owningPackage(path15.dirname(file)) === real2.pkg || platform !== "win32" && isNativeLauncher(head)) return { file: f2, shims };
       shims.push(f2);
     }
   }
@@ -9871,11 +10115,27 @@ function installExitOk(status, listed, platform = process.platform) {
 function runBin(bin, args, env, input, timeout = VERIFY_TIMEOUT_MS) {
   return spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", input, timeout, maxBuffer: Infinity });
 }
+function runBinToFile(bin, args, env) {
+  const dir = mkdtempSync(path15.join(tmpdir2(), "cm-host-out-"));
+  const out2 = path15.join(dir, "stdout");
+  try {
+    const fd = openSync3(out2, "w");
+    let r2;
+    try {
+      r2 = spawnShim(hostBin(bin, env).file ?? bin, args, env, { encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, maxBuffer: Infinity, stdio: ["pipe", fd, "pipe"] });
+    } finally {
+      closeSync3(fd);
+    }
+    return { ...r2, stdout: readFileSync17(out2, "utf8") };
+  } finally {
+    rmSync2(dir, { recursive: true, force: true });
+  }
+}
 function readOr(file) {
-  return existsSync19(file) ? hostText(readFileSync15(file, "utf8")) : void 0;
+  return existsSync19(file) ? hostText(readFileSync17(file, "utf8")) : void 0;
 }
 function readRaw(file) {
-  return existsSync19(file) ? readFileSync15(file, "utf8") : void 0;
+  return existsSync19(file) ? readFileSync17(file, "utf8") : void 0;
 }
 var atomicWrite = atomicWriteFile;
 function pidAlive(pid) {
@@ -9891,16 +10151,27 @@ function p95(xs) {
   return s[Math.min(s.length - 1, Math.ceil(s.length * P95) - 1)];
 }
 function parseFail(_row, file, cause) {
-  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? cause.message : void 0;
+  const detail = cause instanceof CtxError ? cause.vars.detail : cause instanceof SyntaxError ? parseReason(cause) : void 0;
   return `${file} does not parse${detail === void 0 ? "" : ` (${detail})`}; left as is. Fix the file, then re-run setup`;
 }
 var isObj5 = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
+function chainEdit(prior, text2, changes) {
+  prior.after = text2;
+  prior.changes.push(...changes);
+  for (const c3 of prior.keys ? changes : []) {
+    const k = prior.keys.find((x2) => x2.path === c3.path);
+    if (k) k.after = c3.after;
+    else prior.keys.push({ ...c3 });
+  }
+}
+var JSONC_HOOK_FILES = /* @__PURE__ */ new Set(["gemini", "qwen"]);
 function planHookFile(row, hf) {
   const before = readOr(hf.file);
   if (before === void 0) return void 0;
+  const format = JSONC_HOOK_FILES.has(row.id) ? "jsonc" : "json";
   let doc;
   try {
-    doc = JSON.parse(before);
+    doc = parseHostConfig(row.id, hf.file, before, format);
   } catch (e) {
     throw new Error(parseFail(row, hf.file, e));
   }
@@ -9940,7 +10211,15 @@ function planHookFile(row, hf) {
       if (list3.length === 0) groups.splice(g2, 1);
     }
   }
-  return changes.length ? { file: hf.file, before, after: JSON.stringify(doc, null, 2) + "\n", changes } : void 0;
+  if (!changes.length) return void 0;
+  let res;
+  try {
+    res = editHostConfigText(row.id, hf.file, before, format, [[["hooks"], doc.hooks]]);
+  } catch (e) {
+    if (e instanceof CtxError) throw new Error(parseFail(row, hf.file, e));
+    throw e;
+  }
+  return { file: hf.file, before, after: res.text, changes, keys: res.edits.map((e) => ({ file: hf.file, ...e })), format };
 }
 var MARK_LEFT = ["/", "\\", '"'];
 function isOwnHookCommand(cmd, agent) {
@@ -9989,10 +10268,8 @@ function planJsonKeys(row, edits, file, format, want) {
   }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
-  if (prior) {
-    prior.after = res.text;
-    prior.changes.push(...changes);
-  } else edits.push({ file, before: text2, after: res.text, changes, format });
+  if (prior) chainEdit(prior, res.text, changes);
+  else edits.push({ file, before: text2, after: res.text, changes, format });
 }
 function planCodexTrust(row, edits, hooksFile, file, command, env) {
   const hooksText = edits.find((e) => e.file === hooksFile)?.after ?? readOr(hooksFile);
@@ -10010,17 +10287,15 @@ function planCodexTrust(row, edits, hooksFile, file, command, env) {
   }
   if (!res.edits.length) return;
   const changes = res.edits.map((e) => ({ file, ...e }));
-  if (prior) {
-    prior.after = res.text;
-    prior.changes.push(...changes);
-  } else edits.push({ file, before: text2, after: res.text, changes, format: "toml" });
+  if (prior) chainEdit(prior, res.text, changes);
+  else edits.push({ file, before: text2, after: res.text, changes, format: "toml" });
 }
 function isNativeSpec(e, bareV1) {
   return isNativeOpencodeEntry(e, OPENCODE_PLUGIN_KEY, bareV1);
 }
 function isStaleOwnPlugin(e, entry2) {
-  if (typeof e !== "string" || e === entry2 || !path14.isAbsolute(e)) return false;
-  if (e === path14.join(entry2, ...OPENCODE_PLUGIN_PATH)) return true;
+  if (typeof e !== "string" || e === entry2 || !path15.isAbsolute(e)) return false;
+  if (e === path15.join(entry2, ...OPENCODE_PLUGIN_PATH)) return true;
   if (existsSync19(e)) return false;
   const seg = e.split("\\").join("/").split("/");
   const n3 = seg.length;
@@ -10038,8 +10313,8 @@ function nativePluginsKey(doc, file, bareV1) {
     return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k, bareV1));
   });
   if (native(doc)) return true;
-  if (opencodeDirPlugin([path14.dirname(file)]) !== void 0) return true;
-  return OPENCODE_CONFIG_FILES.map((n3) => path14.join(path14.dirname(file), n3)).filter((f2) => f2 !== file).some((f2) => {
+  if (opencodeDirPlugin([path15.dirname(file)]) !== void 0) return true;
+  return OPENCODE_CONFIG_FILES.map((n3) => path15.join(path15.dirname(file), n3)).filter((f2) => f2 !== file).some((f2) => {
     const text2 = readOr(f2);
     if (text2 === void 0 || text2.trim() === "") return false;
     try {
@@ -10108,8 +10383,8 @@ function planHookInstall(row, edits, env) {
 }
 function planOpencodeJson(row, edits) {
   const h2 = row.hookInstall;
-  if (row.id !== "opencode" || h2.kind !== "plugin-list" || path14.basename(h2.file) !== OPENCODE_CONFIG_FILES[0]) return;
-  const json = path14.join(path14.dirname(h2.file), OPENCODE_CONFIG_FILES[1]);
+  if (row.id !== "opencode" || h2.kind !== "plugin-list" || path15.basename(h2.file) !== OPENCODE_CONFIG_FILES[0]) return;
+  const json = path15.join(path15.dirname(h2.file), OPENCODE_CONFIG_FILES[1]);
   if (readOr(json) === void 0) return;
   planJsonKeys(row, edits, json, "jsonc", (doc) => {
     const out2 = [];
@@ -10128,7 +10403,7 @@ function planSkills(row, edits) {
   if (s.kind !== "dir") return;
   for (const f2 of s.files) {
     if (!existsSync19(f2.src)) throw new Error(`preflight: ${f2.src} is missing`);
-    const after = renderSkill(readFileSync15(f2.src, "utf8"), s.prefixes);
+    const after = renderSkill(readFileSync17(f2.src, "utf8"), s.prefixes);
     const before = readRaw(f2.file);
     if (before !== after) edits.push({ plain: true, file: f2.file, before, after, changes: [{ file: f2.file, path: f2.name, before: before === void 0 ? null : "old", after: "SKILL.md" }] });
   }
@@ -10195,7 +10470,7 @@ function opencodeVersion(bin, env) {
   const r2 = runBin(bin, ["--version"], env);
   const text2 = `${r2.stdout}${r2.stderr}`;
   const digits2 = text2.split("").filter((c3) => c3 >= "0" && c3 <= "9" || c3 === ".").join("");
-  if (!digits2.split(".")[0]) return { error: `${bin} --version printed no version: ${text2.trim().split("\n")[0] ?? ""}` };
+  if (!digits2.split(".")[0]) return { error: `${bin} --version printed no version: ${text2.trim().split("\n")[0] ?? ""}`, out: text2 };
   return { major: Number(digits2.split(".")[0]) };
 }
 function opencodeMajor(bin, env) {
@@ -10205,7 +10480,7 @@ function opencodeMajor(bin, env) {
 var OC_CONFIG_ARGS = { 1: ["debug", "config", "--pure"], 2: ["debug", "config", "--standalone"] };
 function opencodeListCheck(bin, major, env) {
   const args = major >= 2 ? OC_CONFIG_ARGS[2] : OC_CONFIG_ARGS[1];
-  const r2 = runBin(bin, [...args], env);
+  const r2 = runBinToFile(bin, [...args], env);
   const what = `${bin} ${args.join(" ")}`;
   const first = (s) => `${s}`.trim().split("\n")[0] ?? "";
   let out2;
@@ -10233,7 +10508,10 @@ var HOST_BROKEN_PREFIX = "host broken: run ";
 var HOST_BROKEN = {
   copilot: [
     { text: "no platform package found", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @github/copilot" },
-    { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" }
+    { text: "GitHub Copilot CLI was not found", prefix: "copilot not installed: run ", fix: "npm install -g @github/copilot" },
+    // #1514 D-1514-COPILOT-NO-MCP-1: Copilot CLI 0.0.353 has no `mcp` subcommand; `copilot mcp list` exits 1 with "error:
+    // Invalid command format." Setup installs through `copilot mcp add` (ADR-0023), so the host's own update comes first.
+    { text: "Invalid command format", prefix: "copilot needs an update for copilot mcp add: run ", fix: "npm install -g @github/copilot" }
   ],
   // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
   // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
@@ -10244,28 +10522,109 @@ var HOST_BROKEN = {
   // #1496 #1492 D-1496-HOST-NO-ENTRY-1: npm's codex/qwen shim runs node on an entry file that is gone (CJS "Cannot find
   // module"); #1488: a gemini bundle imports a package that is gone (ESM "Cannot find package"). Node prints both before
   // the host runs.
+  // #1522 D-1522-HOST-NO-BINARY-1: older @openai/codex launchers (0.130.0) spawn vendor/<triple>/codex/codex with no check
+  // first; with that binary gone Node prints "Error: spawn <path> ENOENT" (EACCES alike) and the launcher exits 1.
   codex: [
     { text: "Missing optional dependency @openai/codex", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
-    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" }
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+    { text: "Error: spawn ", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @openai/codex@latest" },
+    // #1551 D-1551-CODEX-CONFIG-1: codex 0.178.0 reads its config.toml before any command but --version; a setting it
+    // refuses stops every command with "Error: failed to load bootstrap configuration", then "Caused by:" and the setting.
+    { text: "failed to load bootstrap configuration", prefix: "codex cannot load its config.toml: ", fix: "fix the setting codex names", cause: "Caused by:" }
   ],
   gemini: [
     { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" },
     { text: "Cannot find package", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @google/gemini-cli@latest" }
   ],
-  qwen: [{ text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @qwen-code/qwen-code@latest" }]
+  // #1557 D-1557-WIN-EXE-1: Windows' own text for an exe it cannot run (ERROR_EXE_MACHINE_TYPE_MISMATCH) names the exe path;
+  // the package dir in it picks the reinstall: opencode-ai is OpenCode 1.19, @opencode/cli is OpenCode 2.
+  opencode: [
+    {
+      text: "is not compatible with the version of Windows",
+      prefix: HOST_BROKEN_PREFIX,
+      fix: "npm install -g opencode-ai@latest",
+      alt: { word: "@opencode", fix: "npm install -g @opencode/cli@latest" }
+    }
+  ],
+  // #1535 D-1535-QWEN-CATALOG-1: qwen 1.0 checks its model settings before a command runs (ModelNotAvailableError): "Main
+  // model ... not found in its catalog. ... Run /auth to sign in again, or /model to choose another model.", exit 1.
+  qwen: [
+    { text: "Cannot find module", prefix: HOST_BROKEN_PREFIX, fix: "npm install -g @qwen-code/qwen-code@latest" },
+    { text: "not found in its catalog", prefix: "qwen needs a model from its catalog: run ", fix: "qwen, then /model" },
+    // #1565 D-1565-QWEN-DISABLED-1: the same check refuses a selected model with enabled: false (qwen 1.0.0-preview.1
+    // modelProviderManager.ts selectBase): "Model '<key>' is disabled.", exit 1.
+    { text: "' is disabled.", prefix: "qwen's model is disabled: run ", fix: "qwen, then /model" }
+  ]
 };
 var NPM_GLOBAL_ADD = "npm install -g ";
 var BUN_GLOBAL_ADD = "bun add -g ";
 var BUN_HOME_DIR = ".bun";
 function nativeFix(fix, file) {
-  const bun = file !== void 0 && path14.resolve(file).split(path14.sep).includes(BUN_HOME_DIR);
+  const bun = file !== void 0 && path15.resolve(file).split(path15.sep).includes(BUN_HOME_DIR);
   return bun && fix.startsWith(NPM_GLOBAL_ADD) ? BUN_GLOBAL_ADD + fix.slice(NPM_GLOBAL_ADD.length) : fix;
 }
+var BUN_SHIM_TEXT = "bin metadata";
+function bunShimEntry(bin, out2) {
+  if (!out2.includes(BUN_SHIM_TEXT)) return void 0;
+  const npm = HOST_BROKEN[bin]?.find((e) => e.fix.startsWith(NPM_GLOBAL_ADD));
+  return npm && { text: BUN_SHIM_TEXT, prefix: HOST_BROKEN_PREFIX, fix: BUN_GLOBAL_ADD + npm.fix.slice(NPM_GLOBAL_ADD.length) };
+}
 function hostBroken(bin, out2, env) {
-  const b3 = HOST_BROKEN[bin]?.find((e) => out2.includes(e.text));
+  const b3 = HOST_BROKEN[bin]?.find((e) => out2.includes(e.text)) ?? bunShimEntry(bin, out2);
   if (!b3) return void 0;
   const lines = out2.trim().split("\n");
-  return `${b3.prefix}${nativeFix(b3.fix, hostBin(bin, env).file)} (${(lines.find((l) => l.includes(b3.text)) ?? lines[0]).trim()})`;
+  const at = b3.cause === void 0 ? -1 : lines.findIndex((l) => l.includes(b3.cause));
+  const after = at === -1 ? void 0 : lines.slice(at + 1).find((l) => l.trim() !== "");
+  const line = (after ?? lines.find((l) => l.includes(b3.text)) ?? lines[0]).trim();
+  const fix = b3.alt !== void 0 && line.includes(b3.alt.word) ? b3.alt.fix : b3.fix;
+  return `${b3.prefix}${nativeFix(fix, hostBin(bin, env).file)} (${line})`;
+}
+var HOST_UPDATE = {
+  gemini: { words: 2, fix: "npm install -g @google/gemini-cli@latest", brew: "brew upgrade gemini-cli" }
+};
+var BREW_CELLAR_DIR = "Cellar";
+function helpOptions(help) {
+  const names = /* @__PURE__ */ new Set();
+  for (const line of help.split("\n")) {
+    const t2 = line.trim();
+    if (!t2.startsWith("-")) continue;
+    for (const n3 of t2.split("  ")[0].split(",")) names.add(n3.trim().split(" ")[0]);
+  }
+  return names;
+}
+function hostNeedsUpdate(bin, args, env) {
+  const u4 = HOST_UPDATE[bin];
+  if (!u4 || !args) return void 0;
+  const cmd = args.slice(0, u4.words).join(" ");
+  const h2 = runBin(bin, [...args.slice(0, u4.words), "--help"], env);
+  if (h2.status !== 0) return void 0;
+  const help = `${h2.stdout}${h2.stderr}`;
+  const has = help.split("\n").some((l) => l.includes(`${bin} ${cmd} <`));
+  const options = helpOptions(help);
+  if (!options.has("--help")) return void 0;
+  const missing = args.filter((a2) => a2.startsWith("--") && !(has && options.has(a2)));
+  if (has && !missing.length) return void 0;
+  const file = hostBin(bin, env).file;
+  const v = runBin(bin, ["--version"], env);
+  const version = v.status === 0 ? `${v.stdout}`.trim().split("\n")[0] : "";
+  const used = [bin, cmd, ...args.filter((a2) => a2.startsWith("--"))].join(" ");
+  return `${bin} needs an update for ${used}: run ${hostUpdateFix(u4, file)} (${[`${bin} ${version}`.trim(), file].filter(Boolean).join(" at ")})`;
+}
+function hostUpdateFix(u4, file) {
+  const brew = file !== void 0 && realpathSync11(file).split(path15.sep).includes(BREW_CELLAR_DIR);
+  return brew ? u4.brew : nativeFix(u4.fix, file);
+}
+var GEMINI_PKG = "@google/gemini-cli";
+var QWEN_PKG = "@qwen-code/qwen-code";
+function hostPkgVersion(file, name) {
+  if (file === void 0) return void 0;
+  let pkg;
+  try {
+    pkg = owningPackageJson(path15.dirname(realpathSync11(file)));
+  } catch {
+    return void 0;
+  }
+  return pkg?.name === name && typeof pkg.version === "string" ? pkg.version : void 0;
 }
 function installExitLine(bin, file, args, r2, env) {
   const said = `${r2.stderr}`.trim() || `${r2.stdout}`.trim().split("\n")[0] || "no output";
@@ -10275,7 +10634,7 @@ function installExitLine(bin, file, args, r2, env) {
 }
 function qwenGone(row, ctx) {
   const g2 = row.id === "qwen" ? qwenLinkGone(ctx.env, ctx.home, SERVER_KEY, ctx.pkgDir) : void 0;
-  return g2 && { reason: `qwen keeps a link to ${g2.source} (${g2.file}); qwen needs ${path14.join(g2.source, "qwen-extension.json")} there to remove it`, fix: g2.fix };
+  return g2 && { reason: `qwen keeps a link to ${g2.source} (${g2.file}); qwen needs ${path15.join(g2.source, "qwen-extension.json")} there to remove it`, fix: g2.fix };
 }
 function codexGetCheck(what, r2) {
   let doc;
@@ -10297,8 +10656,8 @@ function extensionListAnswered(out2) {
 }
 function extensionRecord(id, env, home) {
   const at = (root, meta, manifest) => {
-    const dir = path14.join(root, "extensions", SERVER_KEY);
-    return { dir, file: path14.join(dir, meta), manifest };
+    const dir = path15.join(root, "extensions", SERVER_KEY);
+    return { dir, file: path15.join(dir, meta), manifest };
   };
   if (id === "gemini") return at(geminiDirOf(env, home), ".gemini-extension-install.json");
   return id === "qwen" ? at(qwenUserDir(env, home), ".qwen-extension-install.json", "qwen-extension.json") : void 0;
@@ -10310,7 +10669,7 @@ function linksHere(rec, pkgDir) {
   } catch {
     return false;
   }
-  return isObj5(doc) && doc.type === "link" && typeof doc.source === "string" && path14.resolve(doc.source) === path14.resolve(pkgDir) && (rec.manifest === void 0 || existsSync19(path14.join(pkgDir, rec.manifest)));
+  return isObj5(doc) && doc.type === "link" && typeof doc.source === "string" && path15.resolve(doc.source) === path15.resolve(pkgDir) && (rec.manifest === void 0 || existsSync19(path15.join(pkgDir, rec.manifest)));
 }
 function linkedExtension(row, ctx) {
   const rec = extensionRecord(row.id, ctx.env, ctx.home);
@@ -10324,7 +10683,9 @@ function listState(row, ctx) {
   if (!l || !hostBin(l.bin, env).file) return { status: void 0 };
   if (row.id === "opencode") {
     const v = opencodeVersion(l.bin, env);
-    return { check: "major" in v ? opencodeListCheck(l.bin, v.major, env) : { name: "list", ok: false, detail: v.error }, status: void 0 };
+    if ("major" in v) return { check: opencodeListCheck(l.bin, v.major, env), status: void 0 };
+    const broken2 = hostBroken(l.bin, v.out, env);
+    return broken2 ? { check: { name: "list", ok: false, detail: broken2 }, status: void 0, broken: broken2 } : { check: { name: "list", ok: false, detail: v.error }, status: void 0 };
   }
   const r2 = runBin(l.bin, l.args, env);
   const what = `${l.bin} ${l.args.join(" ")}`;
@@ -10334,7 +10695,7 @@ function listState(row, ctx) {
       const file = piInstalledIn(env, ctx.home, ctx.pkgDir, process.cwd());
       return { check: file ? { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the packages[] entry in ${file} on disk` } : { name: "list", ok: false, detail: `${late}, and ${piUserSettings(env, ctx.home)} does not list context-mode; run it in a terminal` }, status: void 0 };
     }
-    const rec = row.id === "qwen" ? extensionRecord(row.id, env, ctx.home) : void 0;
+    const rec = extensionRecord(row.id, env, ctx.home);
     if (rec) {
       return linksHere(rec, ctx.pkgDir) ? { check: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the link in ${rec.file} on disk` }, status: void 0, noList: true } : { check: { name: "list", ok: false, detail: `${late}, and ${rec.file} does not link ${ctx.pkgDir}; run it in a terminal` }, status: void 0 };
     }
@@ -10348,6 +10709,8 @@ function listState(row, ctx) {
   const out2 = `${r2.stdout}${r2.stderr}`;
   const broken = r2.status === 0 ? void 0 : hostBroken(l.bin, out2, env);
   if (broken) return { check: { name: "list", ok: false, detail: broken }, status: void 0, broken };
+  const old = r2.status === 0 ? void 0 : hostNeedsUpdate(l.bin, row.cli?.install[0], env);
+  if (old) return { check: { name: "list", ok: false, detail: old }, status: void 0, broken: old };
   if (l.reader === "codex-mcp-get") return { check: codexGetCheck(what, r2), status: void 0 };
   if (row.id === "gemini" && (r2.status !== 0 || !extensionListAnswered(out2) && !out2.includes(SERVER_KEY))) {
     const host = `${r2.stderr}${r2.stdout}`.split("\n").map((l2) => l2.trim()).filter(Boolean).slice(0, 3).join(" ").slice(0, 300);
@@ -10362,10 +10725,10 @@ var SETTINGS_FILES = ["settings.json", "settings.local.json"];
 function disabledBySettings(row) {
   const c3 = row.copy;
   if (!c3) return void 0;
-  const dirs = [path14.dirname(path14.dirname(c3.file)), path14.join(process.cwd(), ".claude")];
+  const dirs = [path15.dirname(path15.dirname(c3.file)), path15.join(process.cwd(), ".claude")];
   for (const dir of dirs) {
     for (const name of SETTINGS_FILES) {
-      const file = path14.join(dir, name);
+      const file = path15.join(dir, name);
       const text2 = readOr(file);
       if (text2 === void 0) continue;
       let doc;
@@ -10389,7 +10752,7 @@ function hookEnabledCheck(row, status) {
 }
 function packageVersion(pkgDir) {
   try {
-    const v = JSON.parse(hostText(readFileSync15(path14.join(pkgDir, "package.json"), "utf8"))).version;
+    const v = JSON.parse(hostText(readFileSync17(path15.join(pkgDir, "package.json"), "utf8"))).version;
     return typeof v === "string" ? v : void 0;
   } catch {
     return void 0;
@@ -10437,9 +10800,9 @@ function copyWarn(row, pkgDir, refreshNotes) {
   return { name: "copy", ok: true, warn: true, detail: `${c3.host} still runs context-mode ${r2.old}, the installed package is ${r2.pkg}${why}; run ${copyFix(c3)}` };
 }
 function degradedDetail(node, env) {
-  const r2 = spawnSync4(node, ["-p", "process.version"], { env, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
+  const r2 = spawnSync5(node, ["-p", "process.version"], { env, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
   const v = `${r2.stdout ?? ""}`.trim();
-  if (v && nodeTooOld(v)) return `Node too old: ${D2_NODE_DETAIL(v)}. Fix: ${D2_NODE_FIX}`;
+  if (v && nodeTooOld(v)) return `Node too old: ${D2_NODE_DETAIL(v, node)}. Fix: ${D2_NODE_FIX}`;
   return `only ctx_doctor is served: ${D2_SQLITE_DETAIL} under ${node}${v ? ` ${v}` : ""}. Fix: ${D2_SQLITE_FIX}`;
 }
 function mcpCheck(cmd, env) {
@@ -10500,7 +10863,7 @@ function hookRound(row, env) {
   const bare = [];
   for (let i2 = 0; i2 < HOOK_SAMPLES; i2++) {
     let t2 = performance.now();
-    const r2 = spawnSync4(cmd[0], cmd.slice(1), { env, input, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
+    const r2 = spawnSync5(cmd[0], cmd.slice(1), { env, input, encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
     wall.push(performance.now() - t2);
     if (r2.status !== 0) return { name: "hook", ok: false, detail: hookExitLine({ status: r2.status, signal: r2.signal, error: r2.error, stdout: "", stderr: `${r2.stderr ?? ""}` }, VERIFY_TIMEOUT_MS) };
     const out2 = `${r2.stdout}`.trim();
@@ -10513,7 +10876,7 @@ function hookRound(row, env) {
       if (!isObj5(j2)) return { name: "hook", ok: false, detail: `hook answer is not a JSON object: ${out2.slice(0, 200)}` };
     }
     t2 = performance.now();
-    spawnSync4(cmd[0], ["-e", ""], { env, timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
+    spawnSync5(cmd[0], ["-e", ""], { env, timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
     bare.push(performance.now() - t2);
   }
   const wallP95Ms = Math.round(p95(wall));
@@ -10533,8 +10896,19 @@ function hookCheck(row, env) {
   }
   return best;
 }
+var OPENCODE_SERVERS_KEY = Object.freeze(["mcp", "servers", SERVER_KEY]);
+var OPENCODE_SERVERS_WORD = `"${OPENCODE_SERVERS_KEY[1]}"`;
 function ownConfigEdits(row, c3, text2) {
   const edits = configEdits(c3);
+  if (row.id === "opencode" && isObj5(c3.value) && text2.includes(OPENCODE_SERVERS_WORD)) {
+    let v2;
+    try {
+      v2 = hostConfigValueAt(parseHostConfig(row.id, c3.file, text2, c3.format), OPENCODE_SERVERS_KEY);
+    } catch {
+      return edits;
+    }
+    return isObj5(v2) && v2.type === c3.value.type ? [[OPENCODE_SERVERS_KEY, { ...v2, command: c3.value.command }], ...edits.slice(1)] : edits;
+  }
   if (row.id !== "codex" || !isObj5(c3.value)) return edits;
   let cur;
   try {
@@ -10585,19 +10959,19 @@ function hookRegisteredCheck(row, env, list3) {
   return { name: "hook-registered", ok: false, detail: issue ?? `${h2.file} lacks the context-mode hook entry${oc2 ? "; run: opencode plugin add context-mode" : ""}` };
 }
 function hookRunsCheck(row, env) {
-  const root = mkdtempSync(path14.join(tmpdir2(), "cm-doctor-runs-"));
+  const root = mkdtempSync(path15.join(tmpdir2(), "cm-doctor-runs-"));
   try {
-    const home = path14.join(root, "home");
-    const proj = path14.join(root, "proj");
+    const home = path15.join(root, "home");
+    const proj = path15.join(root, "proj");
     mkdirSync5(home);
     mkdirSync5(proj);
     const text2 = sampleText();
-    writeFileSync3(path14.join(proj, SAMPLE_FILE), text2);
+    writeFileSync3(path15.join(proj, SAMPLE_FILE), text2);
     const { effect, payload } = hookSample(row.id, proj, text2);
     const sampleEnv = { ...env, HOME: home, USERPROFILE: home };
     delete sampleEnv.CLAUDE_PROJECT_DIR;
     const cmd = row.hookRunCommand;
-    const r2 = spawnSync4(cmd[0], cmd.slice(1), { env: sampleEnv, cwd: proj, input: JSON.stringify(payload), encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
+    const r2 = spawnSync5(cmd[0], cmd.slice(1), { env: sampleEnv, cwd: proj, input: JSON.stringify(payload), encoding: "utf8", timeout: VERIFY_TIMEOUT_MS, windowsHide: true });
     const bad = sampleVerdict(row.id, effect, text2, { status: r2.status, signal: r2.signal, error: r2.error, stdout: `${r2.stdout ?? ""}`, stderr: `${r2.stderr ?? ""}` }, VERIFY_TIMEOUT_MS);
     return bad === null ? { name: "hook-runs", ok: true } : { name: "hook-runs", ok: false, detail: bad };
   } finally {
@@ -10607,8 +10981,8 @@ function hookRunsCheck(row, env) {
 var SEEN_SQL = "SELECT 1 FROM events WHERE agent = ? LIMIT 1";
 var NOT_SEEN_LINE = "not seen yet, run one tool call";
 function hookSeenCheck(row, dataRoot) {
-  const base = path14.join(dataRoot, PROJECTS_DIR_NAME);
-  const dirs = existsSync19(base) ? readdirSync6(base) : [];
+  const base = path15.join(dataRoot, PROJECTS_DIR_NAME);
+  const dirs = existsSync19(base) ? readdirSync8(base) : [];
   let sqlite;
   try {
     sqlite = process.getBuiltinModule("node:sqlite");
@@ -10616,7 +10990,7 @@ function hookSeenCheck(row, dataRoot) {
     sqlite = void 0;
   }
   for (const d of dirs) {
-    const file = path14.join(base, d, DB_FILE_NAME);
+    const file = path15.join(base, d, DB_FILE_NAME);
     if (!sqlite || !existsSync19(file)) continue;
     let db;
     try {
@@ -10633,24 +11007,35 @@ var SKILL_TOOL_STEM = "ctx_";
 function skillsCheck(row, pkgDir) {
   const s = row.skillInstall;
   if (s.kind === "package") {
-    const files = COMMAND_SKILLS.map((n3) => path14.join(pkgDir, s.via, n3, SKILL_FILE));
+    const files = COMMAND_SKILLS.map((n3) => path15.join(pkgDir, s.via, n3, SKILL_FILE));
     const miss = files.filter((f2) => !existsSync19(f2));
     if (miss.length) return { name: "skills", ok: false, detail: `missing ${miss.join(", ")}` };
     const own2 = getAdapter(row.id).toolNamePrefix + SKILL_TOOL_STEM;
     const foreign = [...new Set(ADAPTERS.map((r2) => r2.toolNamePrefix + SKILL_TOOL_STEM))].filter((n3) => n3 !== SKILL_TOOL_STEM && n3 !== own2);
     const bad2 = files.filter((f2) => {
-      const t2 = readFileSync15(f2, "utf8");
+      const t2 = readFileSync17(f2, "utf8");
       return !t2.includes(own2) && foreign.some((n3) => t2.includes(n3));
     });
     return { name: "skills", ok: bad2.length === 0, detail: bad2.length ? `${bad2.join(", ")} without the ${own2}* tool name` : void 0 };
   }
-  const bad = s.files.filter((f2) => readRaw(f2.file) !== (existsSync19(f2.src) ? renderSkill(readFileSync15(f2.src, "utf8"), s.prefixes) : void 0));
+  const bad = s.files.filter((f2) => readRaw(f2.file) !== (existsSync19(f2.src) ? renderSkill(readFileSync17(f2.src, "utf8"), s.prefixes) : void 0));
   return { name: "skills", ok: bad.length === 0, detail: bad.length ? `${bad.map((f2) => f2.file).join(", ")} missing or without the ${s.prefixes.join(" / ") || "plain"} tool prefix` : void 0 };
 }
 var CODEX_CONFIG_FILE2 = "config.toml";
 var EXT_ENABLED_USER = "Enabled (User):";
 var EXT_ENABLED_WORKSPACE = "Enabled (Workspace):";
 var EXT_TRUE = "true";
+function zcodeInstall(home, plugin) {
+  const file = path15.join(home, ...AGENT_HOME_DIR.zcode, "cli", HOST_PLUGINS_DIR_NAME, INSTALLED_PLUGINS_FILE);
+  let doc;
+  try {
+    doc = JSON.parse(readOr(file) ?? "");
+  } catch {
+    return void 0;
+  }
+  const mine = isObj5(doc) && Array.isArray(doc.plugins) ? doc.plugins.find((p3) => isObj5(p3) && p3.id === plugin && typeof p3.installPath === "string" && path15.isAbsolute(p3.installPath) && typeof p3.marketplace === "string") : void 0;
+  return isObj5(mine) ? { file, live: existsSync19(mine.installPath) } : void 0;
+}
 function codexJsonState(n3, text2) {
   let doc;
   try {
@@ -10703,8 +11088,8 @@ function jsonState(n3, text2) {
 }
 function unlistedExtension(n3, env, home, out2, status) {
   if (n3.bin !== "gemini") return void 0;
-  const dir = path14.join(geminiDirOf(env, home), "extensions", n3.plugin);
-  if (!existsSync19(path14.join(dir, "gemini-extension.json"))) return void 0;
+  const dir = path15.join(geminiDirOf(env, home), "extensions", n3.plugin);
+  if (!existsSync19(path15.join(dir, "gemini-extension.json"))) return void 0;
   const cmd = [n3.bin, ...n3.args].join(" ");
   const first = out2.split("\n").map((l) => l.trim()).find((l) => l.length)?.slice(0, 300) ?? `exit ${status}`;
   return { dir, note: `context-mode is installed in ${dir}, and ${cmd} answered "${first}" in place of the extension list; run ${cmd} in a terminal and fix that answer (gemini auth)` };
@@ -10716,7 +11101,7 @@ function slashDir(p3) {
   return r2.endsWith("/") ? r2 : `${r2}/`;
 }
 function geminiEnablement(n3, env, home, cwd) {
-  const file = path14.join(geminiDirOf(env, home), "extensions", EXT_ENABLEMENT_FILE);
+  const file = path15.join(geminiDirOf(env, home), "extensions", EXT_ENABLEMENT_FILE);
   const text2 = readOr(file);
   if (text2 === void 0) return { file, on: true };
   let doc;
@@ -10742,7 +11127,7 @@ function geminiEnablement(n3, env, home, cwd) {
 }
 function diskHookCheck(row, n3, dir) {
   const name = "hook-registered";
-  const file = path14.join(dir, n3.hooksVia);
+  const file = path15.join(dir, n3.hooksVia);
   const text2 = readOr(file);
   if (text2 === void 0) return { name, ok: false, detail: `${file} is missing; run: ${NATIVE_INSTALL[row.id]?.[0]}` };
   let doc;
@@ -10755,7 +11140,7 @@ function diskHookCheck(row, n3, dir) {
 }
 var EXT_BUNDLE_DIR = ["plugins", "claude-code"];
 function diskRow(row, n3, dir) {
-  const bundle = (f2) => path14.join(dir, ...EXT_BUNDLE_DIR, f2);
+  const bundle = (f2) => path15.join(dir, ...EXT_BUNDLE_DIR, f2);
   return {
     ...nativeRow(row, n3),
     listCommand: void 0,
@@ -10777,21 +11162,32 @@ function nativeState(row, env, home, pkgDir) {
   if (r2.error?.code === "ETIMEDOUT") {
     const rec = n3.format === "extension" ? extensionRecord(row.id, env, home) : void 0;
     if (rec && (!existsSync19(rec.dir) || linksHere(rec, pkgDir))) return none;
-    return { ...none, stopped: `${[n3.bin, ...n3.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1e3} s (${r2.signal ?? "timeout"}); run it in a terminal` };
+    const late = `${[n3.bin, ...n3.args].join(" ")} did not answer in ${VERIFY_TIMEOUT_MS / 1e3} s (${r2.signal ?? "timeout"})`;
+    if (n3.format === "json") {
+      const z = zcodeInstall(home, n3.plugin);
+      if (z === void 0) return none;
+      if (z.live) return { state: "enabled", workspaceOff: false, listed: { name: "list", ok: true, warn: true, detail: `${late}; context-mode checked the ${n3.plugin} entry in ${z.file} on disk` } };
+    }
+    if (rec && n3.bin === "gemini" && existsSync19(path15.join(rec.dir, "gemini-extension.json"))) {
+      return geminiOnDisk(n3, env, home, { dir: rec.dir, note: `${late}; context-mode is installed in ${rec.dir}` });
+    }
+    return { ...none, stopped: `${late}; run it in a terminal` };
   }
   if (n3.format === "extension") {
     const out2 = `${r2.stdout}${r2.stderr}`;
     const st = r2.status === 0 ? extensionState(n3, out2) : none;
     if (st.state !== void 0) return st;
     const unlisted = unlistedExtension(n3, env, home, out2, r2.status);
-    if (!unlisted) return st;
-    const en = geminiEnablement(n3, env, home, process.cwd());
-    if (en.bad) return { ...none, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${unlisted.note}` };
-    return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...unlisted, enablement: en.file } };
+    return unlisted ? geminiOnDisk(n3, env, home, unlisted) : st;
   }
   if (r2.status !== 0) return none;
   if (n3.format === "json") return jsonState(n3, `${r2.stdout}`);
   return { state: codexJsonState(n3, `${r2.stdout}`), workspaceOff: false };
+}
+function geminiOnDisk(n3, env, home, disk) {
+  const en = geminiEnablement(n3, env, home, process.cwd());
+  if (en.bad) return { state: void 0, workspaceOff: false, stopped: `${en.file} is not valid JSON, so gemini cannot read which projects enable context-mode; fix that file. ${disk.note}` };
+  return { state: en.on ? "enabled" : "disabled", workspaceOff: false, disk: { ...disk, enablement: en.file } };
 }
 function nativeRow(row, n3) {
   return {
@@ -10807,7 +11203,7 @@ function nativeRow(row, n3) {
 }
 async function nativeResult(row, ctx, apply2) {
   const n3 = row.nativePlugin;
-  const { state, workspaceOff, hookGate, stopped, disk } = nativeState(row, ctx.env, ctx.home, ctx.pkgDir);
+  const { state, workspaceOff, hookGate, stopped, disk, listed } = nativeState(row, ctx.env, ctx.home, ctx.pkgDir);
   const bin = n3 ? hostBin(n3.bin, ctx.env).file : void 0;
   if (stopped) return { id: row.id, status: "FAIL", v1: [], changes: [], checks: [], bin, reason: stopped };
   if (n3?.format === "codex-json" && !bin && codexPluginHomeOf(ctx.pkgDir) !== null) return codexCacheResult(row, ctx, apply2);
@@ -10848,14 +11244,16 @@ async function nativeResult(row, ctx, apply2) {
   if (disk) {
     res.checks = (await verifyRow(diskRow(row, n3, disk.dir), { ...ctx, pkgDir: disk.dir })).map((c3) => c3.name === "hook-registered" ? diskHookCheck(row, n3, disk.dir) : c3);
     res.checks.push({ name: "list", ok: true, warn: true, detail: `${disk.note}; doctor checked the extension files on disk` });
-  } else res.checks = await verifyRow(nativeRow(row, n3), ctx);
+  } else res.checks = await verifyRow(nativeRow(row, n3), ctx, listed && (() => ({ check: listed, status: void 0 })));
   if (n3.hookTrust) res.checks = withHookTrust(res.checks, hooks, !!apply2?.dryRun);
-  if (n3.format === "extension") res.checks = withHookGate(res.checks, geminiGate(n3, ctx, workspaceOff));
+  const gate = n3.format === "extension" ? extensionGate(n3, ctx, workspaceOff) : void 0;
+  res.checks = withHookGate(res.checks, gate?.detail);
   if (n3.format === "json") res.checks = withHookGate(res.checks, hookGate);
   const bad = res.checks.filter((c3) => !c3.ok);
   if (bad.length) {
     res.status = "FAIL";
     res.reason = bad.map((c3) => `${c3.name}: ${c3.detail}`).join("; ");
+    if (bad.length === 1 && gate?.fix) res.fix = gate.fix;
     if (apply2 && !apply2.dryRun && res.changes.length) {
       apply2.run.rollback(row.id, ctx.env);
       res.rolledBack = true;
@@ -10938,7 +11336,7 @@ async function codexCacheResult(row, ctx, apply2) {
   return res;
 }
 function trustPluginHooks(row, ctx, apply2, hooks) {
-  const file = path14.join(codexDirOf(ctx.env, ctx.home), CODEX_CONFIG_FILE2);
+  const file = path15.join(codexDirOf(ctx.env, ctx.home), CODEX_CONFIG_FILE2);
   const text2 = readOr(file);
   let edit;
   try {
@@ -10955,14 +11353,24 @@ function trustPluginHooks(row, ctx, apply2, hooks) {
   }
   return edit.edits.map((e) => ({ file, ...e }));
 }
-function geminiGate(n3, ctx, workspaceOff) {
+function extensionGate(n3, ctx, workspaceOff) {
   if (n3.bin === "qwen") {
-    if (workspaceOff && n3.enable) return `qwen runs no hook: context-mode is disabled for this workspace; run ${n3.bin} ${n3.enable.join(" ")}`;
-    return qwenHooksOff(ctx.env, ctx.home, process.cwd());
+    if (workspaceOff && n3.enable) return { detail: `qwen runs no hook: context-mode is disabled for this workspace; run ${n3.bin} ${n3.enable.join(" ")}` };
+    return qwenHooksGate(ctx.env, ctx.home, ctx.cwd ?? process.cwd(), hostPkgVersion(hostBin(n3.bin, ctx.env).file, QWEN_PKG));
   }
+  const detail = geminiGate(n3, ctx, workspaceOff);
+  return detail === void 0 ? void 0 : { detail };
+}
+function geminiGate(n3, ctx, workspaceOff) {
   if (n3.bin !== "gemini") return void 0;
+  const file = hostBin(n3.bin, ctx.env).file;
+  const version = hostPkgVersion(file, GEMINI_PKG);
+  const update = HOST_UPDATE[n3.bin];
+  if (version !== void 0 && update && !geminiLoadsExtensionHooks(version)) {
+    return `gemini ${version} runs extension hooks from ${GEMINI_HOOKS_FROM} on: run ${hostUpdateFix(update, file)} (gemini ${version} at ${file})`;
+  }
   if (workspaceOff && n3.enable) return `gemini lists context-mode disabled for this workspace, so it runs no hook; run ${n3.bin} ${n3.enable.join(" ")} --scope workspace`;
-  return geminiSettingsGate(ctx.env, ctx.home, process.cwd());
+  return geminiSettingsGate(ctx.env, ctx.home, process.cwd(), version);
 }
 function withHookGate(checks, detail) {
   if (detail === void 0) return checks;
@@ -11062,16 +11470,16 @@ var Run = class {
     this.runId = runId;
   }
   get dir() {
-    return path14.join(this.root, BACKUP_DIR, this.runId);
+    return path15.join(this.root, BACKUP_DIR, this.runId);
   }
   save() {
-    if (this.manifest) atomicWrite(path14.join(this.dir, MANIFEST2), JSON.stringify(this.manifest, null, 2));
+    if (this.manifest) atomicWrite(path15.join(this.dir, MANIFEST2), JSON.stringify(this.manifest, null, 2));
   }
   record(e, bytes) {
     if (!this.manifest) this.manifest = { runId: this.runId, path: this.dir, entries: [] };
     if (bytes !== void 0) {
-      const rel = path14.join(FILES, String(this.manifest.entries.length));
-      atomicWrite(path14.join(this.dir, rel), bytes);
+      const rel = path15.join(FILES, String(this.manifest.entries.length));
+      atomicWrite(path15.join(this.dir, rel), bytes);
       e.backup = rel;
     }
     this.manifest.entries.push(e);
@@ -11080,7 +11488,7 @@ var Run = class {
   /** Back up `raw`, then write `text`. For a key editor edit (`format` set) the entry also keeps a digest of `text` and the
    *  keys it set: --remove then tells a file nobody changed since setup from one the host or the user edited (D-OC2-REMOVE-1). */
   write(agent, file, raw, text2, edit) {
-    const keys = edit.format === void 0 ? void 0 : edit.changes.map((c3) => ({ path: String(c3.path), before: c3.before, after: c3.after }));
+    const keys = edit.format === void 0 ? void 0 : (edit.keys ?? edit.changes).map((c3) => ({ path: String(c3.path), before: c3.before, after: c3.after }));
     this.record({ agent, file, existed: raw !== void 0, ...keys ? { wrote: digest(text2), format: edit.format, keys } : {} }, raw);
     atomicWrite(file, text2);
   }
@@ -11102,7 +11510,7 @@ function undo(dir, entries, env) {
       continue;
     }
     if (!e.file) continue;
-    const base = e.existed && e.backup ? readFileSync15(path14.join(dir, e.backup), "utf8") : void 0;
+    const base = e.existed && e.backup ? readFileSync17(path15.join(dir, e.backup), "utf8") : void 0;
     const now = e.keys !== void 0 ? readRaw(e.file) : void 0;
     if (now !== void 0 && digest(now) !== e.wrote) {
       undoKeys(e, now, base);
@@ -11113,7 +11521,7 @@ function undo(dir, entries, env) {
   }
   return left;
 }
-var digest = (text2) => createHash2("sha256").update(text2).digest("hex");
+var digest = (text2) => createHash3("sha256").update(text2).digest("hex");
 function undoKeys(e, now, base) {
   const file = e.file, format = e.format, text2 = hostText(now);
   let res;
@@ -11159,13 +11567,13 @@ function undoValue(cur, k) {
 function keyUndos(doc, was, keys) {
   const out2 = [];
   const after = structuredClone(doc);
-  const walk = (node, at) => {
+  const walk2 = (node, at) => {
     if (!isObj5(node)) return;
     for (const [k, v] of Object.entries(node)) {
       const key = [...at, k], joined = key.join(".");
       const own2 = keys.find((x2) => x2.path === joined);
       if (own2 === void 0) {
-        if (keys.some((x2) => x2.path.startsWith(joined + "."))) walk(v, key);
+        if (keys.some((x2) => x2.path.startsWith(joined + "."))) walk2(v, key);
         continue;
       }
       const next = undoValue(v, own2);
@@ -11174,7 +11582,7 @@ function keyUndos(doc, was, keys) {
       setAt(after, key, next);
     }
   };
-  walk(doc, []);
+  walk2(doc, []);
   for (const [key, next] of [...out2]) {
     if (next !== void 0) continue;
     for (let n3 = key.length - 1; n3 > 0; n3--) {
@@ -11202,12 +11610,12 @@ function setAt(doc, key, value) {
 }
 function copilotDirs(ctx) {
   const own2 = copilotDirOf(ctx.env, ctx.home);
-  const home = path14.join(ctx.home, ".copilot");
+  const home = path15.join(ctx.home, ".copilot");
   return own2 === home ? [own2] : [own2, home];
 }
 function makeCopilotDirs(files, ctx) {
   for (const dir of copilotDirs(ctx)) {
-    if (!existsSync19(dir) && files.some((f2) => f2.startsWith(dir + path14.sep))) mkdirSync5(dir, { recursive: true, mode: 448 });
+    if (!existsSync19(dir) && files.some((f2) => f2.startsWith(dir + path15.sep))) mkdirSync5(dir, { recursive: true, mode: 448 });
   }
 }
 function openCopilotDir(row, ctx) {
@@ -11215,7 +11623,7 @@ function openCopilotDir(row, ctx) {
   const dir = copilotDirOf(ctx.env, ctx.home);
   let mode;
   try {
-    mode = statSync4(dir).mode;
+    mode = statSync5(dir).mode;
   } catch {
     return void 0;
   }
@@ -11223,33 +11631,81 @@ function openCopilotDir(row, ctx) {
 }
 var LOCK_STALE_MS = 45 * 6e4;
 var LOCK_HELD = "setup lock held";
+var LOCK_WRITE_MS = 1e4;
+var LOCK_ASIDE_SUFFIX = ".stale";
+function lockText(runId) {
+  return JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() });
+}
 function takeLock(root, runId, again) {
-  const file = path14.join(root, LOCK_FILE);
+  const file = path15.join(root, LOCK_FILE);
   mkdirSync5(root, { recursive: true });
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      writeFileSync3(file, JSON.stringify({ pid: process.pid, runId, startedAt: Date.now() }), { flag: "wx" });
+      writeFileSync3(file, lockText(runId), { flag: "wx" });
       return void 0;
     } catch (e) {
       if (e.code !== "EEXIST") throw e;
+      let text2;
+      try {
+        text2 = readFileSync17(file, "utf8");
+      } catch {
+        continue;
+      }
       let pid = 0;
       let holder = "?";
       let startedAt = 0;
+      let parsed = false;
       try {
-        const l = JSON.parse(readFileSync15(file, "utf8"));
+        const l = JSON.parse(text2);
         pid = Number(l.pid);
         holder = String(l.runId ?? "?");
-        startedAt = typeof l.startedAt === "number" ? l.startedAt : statSync4(file).mtimeMs;
+        startedAt = typeof l.startedAt === "number" ? l.startedAt : statSync5(file).mtimeMs;
+        parsed = true;
       } catch {
+        try {
+          startedAt = statSync5(file).mtimeMs;
+        } catch {
+          continue;
+        }
       }
       const age = Date.now() - startedAt;
-      if (pid && age < LOCK_STALE_MS && pidAlive(pid)) {
-        return `${LOCK_HELD}: ${file} belongs to pid ${pid} (run ${holder}, started ${Math.max(0, Math.round(age / 1e3))} s ago). Fix: wait for that run to end, then run ${again}`;
+      const held = parsed ? pid && age < LOCK_STALE_MS && pidAlive(pid) : age < LOCK_WRITE_MS;
+      if (held) {
+        return `${LOCK_HELD}: ${file} belongs to pid ${pid || "?"} (run ${holder}, started ${Math.max(0, Math.round(age / 1e3))} s ago). Fix: wait for that run to end, then run ${again}`;
       }
-      rmSync2(file, { force: true });
+      dropStale(file, text2);
     }
   }
   return `setup lock ${file} could not be taken`;
+}
+function dropStale(file, seen) {
+  const aside = file + "." + String(process.pid) + LOCK_ASIDE_SUFFIX;
+  try {
+    renameWithRetry(file, aside);
+  } catch {
+    return;
+  }
+  let now;
+  try {
+    now = readFileSync17(aside, "utf8");
+  } catch {
+  }
+  if (now !== seen) {
+    try {
+      linkSync2(aside, file);
+    } catch {
+      if (!existsSync19(file)) renameWithRetry(aside, file);
+    }
+  }
+  rmSync2(aside, { force: true });
+}
+function dropLock(root, runId) {
+  const file = path15.join(root, LOCK_FILE);
+  try {
+    const l = JSON.parse(readFileSync17(file, "utf8"));
+    if (l.pid === process.pid && l.runId === runId) rmSync2(file, { force: true });
+  } catch {
+  }
 }
 function agentHomeDir(id, ctx) {
   if (id === "claude-code") return claudeDirOf(ctx.env, ctx.home);
@@ -11257,7 +11713,7 @@ function agentHomeDir(id, ctx) {
   if (id === "kiro") return kiroDirOf(ctx.env, ctx.home);
   if (id === "opencode") return opencodeDirOf(ctx.env, ctx.home);
   if (id === "gemini") return geminiDirOf(ctx.env, ctx.home);
-  return path14.join(ctx.home, ...AGENT_HOME_DIR[id]);
+  return path15.join(ctx.home, ...AGENT_HOME_DIR[id]);
 }
 function detectAgents(reg, ctx) {
   return reg.filter((r2) => existsSync19(agentHomeDir(r2.id, ctx)) || r2.listCommand && which(r2.listCommand.bin, ctx.env)).map((r2) => r2.id);
@@ -11267,9 +11723,9 @@ async function runSetup(opts) {
   const runId = opts.runId ?? (/* @__PURE__ */ new Date()).toISOString().split(":").join("-").split(".").join("-");
   const reg = buildRegistry(ctx);
   const nodeVersion = opts.nodeVersion ?? process.version;
-  if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion }) };
+  if (nodeTooOld(nodeVersion)) return { exitCode: 1, agents: [], error: formatError("NODE_TOO_OLD", { v: nodeVersion, file: process.execPath }) };
   for (const f2 of ["server.mjs", "hook.mjs"]) {
-    if (!existsSync19(path14.join(ctx.pkgDir, f2))) return { exitCode: 1, agents: [], error: `preflight: ${path14.join(ctx.pkgDir, f2)} is missing` };
+    if (!existsSync19(path15.join(ctx.pkgDir, f2))) return { exitCode: 1, agents: [], error: `preflight: ${path15.join(ctx.pkgDir, f2)} is missing` };
   }
   const ids = opts.agents ?? detectAgents(reg, ctx);
   const root = dataRootOf(ctx.env, ctx.home);
@@ -11282,7 +11738,7 @@ async function runSetup(opts) {
   let current;
   const onAbort = () => {
     if (current !== void 0 && !opts.dryRun) run.rollback(current, ctx.env);
-    if (!opts.dryRun) rmSync2(path14.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   };
   opts.signal?.addEventListener("abort", onAbort, { once: true });
   try {
@@ -11301,7 +11757,7 @@ async function runSetup(opts) {
     }
   } finally {
     opts.signal?.removeEventListener("abort", onAbort);
-    if (!opts.dryRun) rmSync2(path14.join(root, LOCK_FILE), { force: true });
+    if (!opts.dryRun) dropLock(root, runId);
   }
   return { exitCode: agents.some((a2) => a2.status === "FAIL") ? 1 : 0, agents, backupDir: run.manifest ? run.dir : void 0 };
 }
@@ -11318,8 +11774,9 @@ async function setupRow(row, ctx, run, dryRun, list3 = () => listState(row, ctx)
   const open = openCopilotDir(row, ctx);
   if (open) return { ...res, status: "FAIL", reason: `${open} is writable by group or others; Copilot CLI keeps its storage dir private`, fix: `chmod go-w ${open}` };
   let plan;
-  const readsList = needsBin || dryRun && row.listCommand?.reader === "codex-mcp-get";
+  const readsList = needsBin || dryRun && (row.listCommand?.reader === "codex-mcp-get" || row.id === "opencode");
   let down;
+  let gateFix;
   const verifyList = () => {
     const s = listState(row, ctx);
     down = s.broken;
@@ -11335,7 +11792,7 @@ async function setupRow(row, ctx, run, dryRun, list3 = () => listState(row, ctx)
     return { ...res, status: "FAIL", reason: e.message };
   }
   const configEdited = (file) => plan.edits.some((e) => e.file === file && e.changes.some((c3) => !isTrust(row, c3)));
-  const v1Now = () => detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home), opencodeCacheDir: opencodeCacheDirOf(ctx.env, ctx.home) }).filter((f2) => !(row.config && f2.file === row.config.file && !configEdited(f2.file)));
+  const v1Now = () => detectV1(row.id, ctx.home, { claudeDir: claudeDirOf(ctx.env, ctx.home), codexDir: codexDirOf(ctx.env, ctx.home), geminiDir: geminiDirOf(ctx.env, ctx.home), copilotDir: copilotDirOf(ctx.env, ctx.home), kiroDir: kiroDirOf(ctx.env, ctx.home), opencodeDir: opencodeDirOf(ctx.env, ctx.home), opencodeCacheDir: opencodeCacheDirOf(ctx.env, ctx.home), piAgentDir: piAgentDirOf(ctx.env, ctx.home) }).filter((f2) => !(row.config && f2.file === row.config.file && !configEdited(f2.file)));
   res.v1 = v1Now();
   const piUpdate = piNpmUpdate(row, res.v1);
   res.changes = [...plan.edits.flatMap((e) => e.changes), ...[...plan.cli, ...plan.refresh, ...piUpdate].map((args) => ({ command: [row.cli.bin, ...args] }))];
@@ -11354,8 +11811,13 @@ async function setupRow(row, ctx, run, dryRun, list3 = () => listState(row, ctx)
       run.write(row.id, e.file, raw, e.plain || raw === void 0 ? e.after : withLayout(e.after, hostLayout(raw)), e);
     }
     for (const args of plan.cli) {
+      const back = row.cli.undoOf?.(args);
       const r2 = runBin(row.cli.bin, args, ctx.env, row.cli.input ?? "", INSTALL_TIMEOUT_MS);
-      if (!installExitOk(r2.status, r2.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) throw new Error(installExitLine(row.cli.bin, res.bin, args, r2, ctx.env));
+      if (!installExitOk(r2.status, r2.status === WIN_EXIT_CRASH && listCheck(row, ctx)?.ok === true)) {
+        down = hostNeedsUpdate(row.cli.bin, args, ctx.env);
+        throw new Error(installExitLine(row.cli.bin, res.bin, args, r2, ctx.env));
+      }
+      if (back) run.record({ agent: row.id, undo: { bin: row.cli.bin, args: back } });
     }
     if (plan.cli.length) for (const args of row.cli.remove) run.record({ agent: row.id, undo: { bin: row.cli.bin, args } });
     const refreshNotes = [];
@@ -11371,6 +11833,8 @@ async function setupRow(row, ctx, run, dryRun, list3 = () => listState(row, ctx)
     }
     res.changes.push(...await enableCopilotHooks(row, ctx, run));
     res.checks = await verifyRow(row, ctx, verifyList);
+    const gate = row.nativePlugin?.format === "extension" ? extensionGate(row.nativePlugin, ctx, false) : void 0;
+    res.checks = withHookGate(res.checks, gate?.detail);
     if (plan.refresh.length) {
       const w = copyWarn(row, ctx.pkgDir, refreshNotes);
       if (w) res.checks = res.checks.map((c3) => c3.name === "copy" ? w : c3);
@@ -11378,9 +11842,10 @@ async function setupRow(row, ctx, run, dryRun, list3 = () => listState(row, ctx)
     const bad = res.checks.filter((c3) => !c3.ok);
     const keep = bad.length === 1 && bad[0].name === "hook-registered" ? fixLineOf(row) : void 0;
     if (keep) return { ...res, status: "FAIL", reason: `${bad[0].name}: ${bad[0].detail}`, fix: keep };
+    if (bad.length === 1) gateFix = gate?.fix;
     if (bad.length) throw new Error(bad.map((c3) => `${c3.name}: ${c3.detail}`).join("; "));
   } catch (e) {
-    const fix = fixLineOf(row);
+    const fix = fixLineOf(row) ?? gateFix;
     const left = run.rollback(row.id, ctx.env);
     const broken = down ?? (row.cli ? hostBroken(row.cli.bin, e.message, ctx.env) : void 0);
     if (broken) return { ...res, status: "SKIPPED", reason: broken };
@@ -11397,7 +11862,7 @@ async function runDoctor(opts) {
   const ctx = { home: opts.home, pkgDir: opts.pkgDir, env: opts.env, cwd: opts.cwd };
   const reg = buildRegistry(ctx);
   for (const f2 of ["server.mjs", "hook.mjs"]) {
-    if (!existsSync19(path14.join(ctx.pkgDir, f2))) return { exitCode: 1, agents: [], error: `preflight: ${path14.join(ctx.pkgDir, f2)} is missing` };
+    if (!existsSync19(path15.join(ctx.pkgDir, f2))) return { exitCode: 1, agents: [], error: `preflight: ${path15.join(ctx.pkgDir, f2)} is missing` };
   }
   const ids = opts.agents ?? detectAgents(reg, ctx);
   const run = new Run(dataRootOf(ctx.env, ctx.home), "doctor");
@@ -11466,7 +11931,7 @@ function missingPinnedChecks(row) {
       cur = void 0;
     }
     if (isObj5(cur) && Array.isArray(cur.args)) {
-      for (const a2 of cur.args) if (typeof a2 === "string" && path14.basename(a2) === "server.mjs") paths.push(a2);
+      for (const a2 of cur.args) if (typeof a2 === "string" && path15.basename(a2) === "server.mjs") paths.push(a2);
     }
   }
   const h2 = row.hookInstall;
@@ -11478,15 +11943,15 @@ function missingPinnedChecks(row) {
     } catch {
       doc = void 0;
     }
-    const walk = (v) => {
+    const walk2 = (v) => {
       if (typeof v === "string") {
         if (isOwnHookCommand(v, row.id)) paths.push(hookPathOf(v));
-      } else if (Array.isArray(v)) v.forEach(walk);
-      else if (isObj5(v)) Object.values(v).forEach(walk);
+      } else if (Array.isArray(v)) v.forEach(walk2);
+      else if (isObj5(v)) Object.values(v).forEach(walk2);
     };
-    if (isObj5(doc)) walk(doc.hooks);
+    if (isObj5(doc)) walk2(doc.hooks);
   }
-  return [...new Set(paths)].filter((f2) => path14.isAbsolute(f2) && !existsSync19(f2)).map((f2) => ({ name: "missing-file", ok: false, detail: `${f2} does not exist (a Codex plugin update replaces its version dir); run: context-mode setup` }));
+  return [...new Set(paths)].filter((f2) => path15.isAbsolute(f2) && !existsSync19(f2)).map((f2) => ({ name: "missing-file", ok: false, detail: `${f2} does not exist (a Codex plugin update replaces its version dir); run: context-mode setup` }));
 }
 function hookPathOf(cmd) {
   const at = cmd.lastIndexOf(HOOK_BUNDLE);
@@ -11498,7 +11963,7 @@ function notSetUpReason(row, res, env) {
   const h2 = row.hookInstall;
   const missing = row.id === "opencode" && h2.kind === "plugin-list" && res.changes.some((c3) => c3.path === h2.key[0]);
   const oc2 = missing && hostBin("opencode", env).file !== void 0 && opencodeMajor("opencode", env) >= 2;
-  const dead = missing ? opencodeDirPlugins(opencodePluginDirs(path14.dirname(h2.file), h2.worktree)).find((p3) => !p3.loads) : void 0;
+  const dead = missing ? opencodeDirPlugins(opencodePluginDirs(path15.dirname(h2.file), h2.worktree)).find((p3) => !p3.loads) : void 0;
   const hint = dead ? `; ${dead.file} loads context-mode once ${OPENCODE_PACKAGE_DIR_HINT} is next to it or above it` : "";
   if (oc2) return `${NOT_SET_UP_REASON}, or run: opencode plugin add context-mode${hint}`;
   if (hint) return NOT_SET_UP_REASON + hint;
@@ -11534,21 +11999,21 @@ function isTrust(row, c3) {
 function runRemove(opts) {
   const env = opts.env ?? process.env;
   const root = dataRootOf(env, opts.home);
-  const base = path14.join(root, BACKUP_DIR);
+  const base = path15.join(root, BACKUP_DIR);
   if (!existsSync19(base)) return { exitCode: 0, restored: 0 };
   const held = takeLock(root, "remove", "context-mode setup --remove --yes again");
   if (held) return { exitCode: 1, restored: 0, error: held };
   let restored = 0;
   try {
-    const runs = readdirSync6(base).map((r2) => path14.join(base, r2)).filter((d) => existsSync19(path14.join(d, MANIFEST2))).sort().reverse();
+    const runs = readdirSync8(base).map((r2) => path15.join(base, r2)).filter((d) => existsSync19(path15.join(d, MANIFEST2))).sort().reverse();
     for (const dir of runs) {
-      const m3 = JSON.parse(readFileSync15(path14.join(dir, MANIFEST2), "utf8"));
+      const m3 = JSON.parse(readFileSync17(path15.join(dir, MANIFEST2), "utf8"));
       undo(dir, m3.entries, env);
       restored += m3.entries.length;
-      renameWithRetry(path14.join(dir, MANIFEST2), path14.join(dir, MANIFEST_DONE));
+      renameWithRetry(path15.join(dir, MANIFEST2), path15.join(dir, MANIFEST_DONE));
     }
   } finally {
-    rmSync2(path14.join(root, LOCK_FILE), { force: true });
+    dropLock(root, "remove");
   }
   return { exitCode: 0, restored };
 }
@@ -11634,7 +12099,7 @@ function redact(text2, ctx) {
 }
 function fingerprint(command, agents, ctx) {
   const key = agents.filter((a2) => a2.status === "FAIL").map((a2) => `${a2.id}:${redact(a2.reason ?? "", ctx).replace(/[0-9]+/g, "N")}`).sort().join("\n");
-  return createHash3("sha256").update(`${command}
+  return createHash4("sha256").update(`${command}
 ${key}`).digest("hex").slice(0, 12);
 }
 function buildIssueReport(command, res, ui) {
@@ -11672,7 +12137,7 @@ function buildIssueReport(command, res, ui) {
   return { text: redact(lines.join("\n"), ui.ctx), title };
 }
 function ghReady(env) {
-  const r2 = spawnSync5("gh", ["auth", "status"], { env, stdio: "ignore", timeout: 1e4, windowsHide: true });
+  const r2 = spawnSync6("gh", ["auth", "status"], { env, stdio: "ignore", timeout: 1e4, windowsHide: true });
   return r2.status === 0;
 }
 function issueUrl(title, summary) {
@@ -11682,9 +12147,9 @@ async function report(ui, command, res, write) {
   const { text: text2, title } = buildIssueReport(command, res, ui);
   let file = "";
   if (write) {
-    const dir = path15.join(dataRootOf(ui.ctx.env, ui.ctx.home), REPORT_DIR);
+    const dir = path16.join(dataRootOf(ui.ctx.env, ui.ctx.home), REPORT_DIR);
     mkdirSync6(dir, { recursive: true });
-    file = path15.join(dir, `${command}-${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}.md`);
+    file = path16.join(dir, `${command}-${(/* @__PURE__ */ new Date()).toISOString().replace(/[:.]/g, "-")}.md`);
     writeFileSync4(file, text2);
   }
   const gh = `gh issue create --repo ${ISSUE_REPO} --title ${JSON.stringify(title)} --label bug --body-file ${JSON.stringify(file || "<report>")}`;
@@ -11702,7 +12167,7 @@ async function report(ui, command, res, write) {
     return;
   }
   if (file && ghReady(ui.ctx.env)) {
-    const r2 = spawnSync5("gh", ["issue", "create", "--repo", ISSUE_REPO, "--title", title, "--label", "bug", "--body-file", file], { env: ui.ctx.env, encoding: "utf8", timeout: 6e4, windowsHide: true });
+    const r2 = spawnSync6("gh", ["issue", "create", "--repo", ISSUE_REPO, "--title", title, "--label", "bug", "--body-file", file], { env: ui.ctx.env, encoding: "utf8", timeout: 6e4, windowsHide: true });
     if (r2.status === 0) {
       p3.log.success(`Issue opened: ${`${r2.stdout}`.trim()}`);
       return;
@@ -11795,7 +12260,7 @@ async function remove(ui) {
     }
   }
   if (ui.f.dryRun) {
-    out(`Would restore every file recorded under ${path15.join(dataRootOf(ui.ctx.env, ui.ctx.home), "backups")}`);
+    out(`Would restore every file recorded under ${path16.join(dataRootOf(ui.ctx.env, ui.ctx.home), "backups")}`);
     return EXIT_OK;
   }
   const r2 = runRemove({ home: ui.ctx.home, env: ui.ctx.env });
@@ -11817,7 +12282,7 @@ async function setup(ui) {
   if (f2.list) return list2(ui);
   if (f2.remove) return remove(ui);
   if (nodeTooOld(process.version)) {
-    err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version })}`);
+    err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`);
     return EXIT_FAIL;
   }
   if (f2.dryRun) {
@@ -11873,7 +12338,7 @@ async function setup(ui) {
 }
 async function doctor(ui) {
   if (nodeTooOld(process.version)) {
-    err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version })}`);
+    err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`);
     return EXIT_FAIL;
   }
   const spin = spinner2(ui);
@@ -11920,6 +12385,10 @@ async function upgrade(ui) {
   const install = `npm i -g ${spec}`;
   const agentArgs = f2.agents ? ["--agents", f2.agents.join(",")] : [];
   const repairArgs = ["setup", "--repair", "--yes", ...agentArgs, ...f2.json ? ["--json"] : [], ...f2.quiet ? ["--quiet"] : []];
+  if (nodeTooOld(process.version)) {
+    err(`context-mode: ${formatError("NODE_TOO_OLD", { v: process.version, file: process.execPath })}`);
+    return EXIT_FAIL;
+  }
   if (f2.dryRun) {
     out(install);
     out(`context-mode ${repairArgs.join(" ")}`);
@@ -11937,21 +12406,38 @@ async function upgrade(ui) {
   }
   const shell = process.platform === "win32";
   progress2(ui, `running ${install}`);
-  const r2 = spawnSync5(npm, ["i", "-g", spec], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true });
+  const r2 = spawnSync6(npm, ["i", "-g", spec], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true });
   if (r2.status !== 0) {
     const why = (`${r2.stderr ?? ""}`.trim().split("\n").pop() ?? "") || (r2.error?.message ?? "");
     err(`FAIL upgrade: ${install} exited ${r2.status ?? "?"}${why ? `: ${why}` : ""}. Fix: ${install}`);
     return EXIT_FAIL;
   }
-  const root = `${spawnSync5(npm, ["root", "-g"], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true }).stdout ?? ""}`.trim();
-  const cli = path15.join(root, "context-mode", "cli.mjs");
+  const root = `${spawnSync6(npm, ["root", "-g"], { env: ui.ctx.env, encoding: "utf8", shell, windowsHide: true }).stdout ?? ""}`.trim();
+  const cli = path16.join(root, "context-mode", "cli.mjs");
   if (!root || !existsSync20(cli)) {
     err(`FAIL upgrade: ${cli} not found after ${install}. Fix: ${install}`);
     return EXIT_FAIL;
   }
+  const dir = path16.dirname(cli);
+  try {
+    verifySums(dir);
+  } catch {
+    err(`FAIL upgrade: ${dir} does not match its SHA256SUMS after ${install}. Fix: ${install}`);
+    return EXIT_FAIL;
+  }
+  const had = ui.env.version;
+  const back = `npm i -g context-mode@${had}`;
+  const got = bundleVersion(dir) ?? "?";
+  if (f2.tag === void 0 && compareVersions(got, had) === -1) {
+    err(`FAIL upgrade: ${install} installed ${got}, older than the ${had} that ran. Fix: ${back}`);
+    return EXIT_FAIL;
+  }
+  progress2(ui, `context-mode ${had} -> ${got}`);
   progress2(ui, `running context-mode ${repairArgs.join(" ")}`);
-  const c3 = spawnSync5(process.execPath, [cli, ...repairArgs], { env: ui.ctx.env, stdio: "inherit", windowsHide: true });
-  return c3.status ?? (c3.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  const c3 = spawnSync6(process.execPath, [cli, ...repairArgs], { env: ui.ctx.env, stdio: "inherit", windowsHide: true });
+  const code = c3.status ?? (c3.signal === "SIGINT" ? EXIT_SIGINT : EXIT_FAIL);
+  if (code !== EXIT_OK && code !== EXIT_SIGINT) err(`To go back to ${had}: ${back}`);
+  return code;
 }
 async function runCommand(cmd, args, env) {
   let f2;
@@ -11984,12 +12470,12 @@ Run context-mode ${cmd} --help.`);
 }
 
 // src/entries/is-entry.ts
-import { realpathSync as realpathSync11 } from "node:fs";
+import { realpathSync as realpathSync12 } from "node:fs";
 function isEntry(main2, argv1, self) {
   if (main2 !== void 0) return main2;
   if (argv1 === void 0 || argv1 === "") return false;
   try {
-    return realpathSync11(argv1) === realpathSync11(self);
+    return realpathSync12(argv1) === realpathSync12(self);
   } catch {
     return false;
   }
@@ -12041,10 +12527,10 @@ function route(argv, version, stdinTTY = true) {
 ` };
 }
 function main() {
-  const dir = path16.dirname(realpathSync12(fileURLToPath3(import.meta.url)));
+  const dir = path17.dirname(realpathSync13(fileURLToPath3(import.meta.url)));
   let version = "";
   try {
-    version = String(JSON.parse(readFileSync16(path16.join(dir, PACKAGE_FILE), "utf8")).version);
+    version = String(JSON.parse(readFileSync18(path17.join(dir, PACKAGE_FILE), "utf8")).version);
   } catch (err2) {
     process.stderr.write(`${SERVER_KEY}: cannot read ${PACKAGE_FILE}: ${err2.message}
 `);
@@ -12068,7 +12554,7 @@ function main() {
     process.exitCode = r2.code;
     return;
   }
-  const child = spawn6(process.execPath, [path16.join(dir, r2.file), ...r2.args], { stdio: "inherit", windowsHide: true });
+  const child = spawn6(process.execPath, [path17.join(dir, r2.file), ...r2.args], { stdio: "inherit", windowsHide: true });
   process.on("SIGINT", () => {
   });
   child.on("error", (err2) => {

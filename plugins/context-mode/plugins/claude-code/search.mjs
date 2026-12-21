@@ -161,6 +161,8 @@ var KILL_GRACE_MS = 1e3;
 var PIPE_EOF_GRACE_MS = 250;
 var PIPE_DRAIN_MAX_MS = 2e3;
 var DB_TIMEOUT_MS = 5e3;
+var SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1e3;
+var SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 var DB_WAL_SUFFIX = "-wal";
 var DB_SHM_SUFFIX = "-shm";
 var DB_TMP_SUFFIX = ".tmp";
@@ -174,7 +176,8 @@ var SQLITE_NOTADB_CODE = 26;
 var HOOK_TIMEOUT_MS = 5e3;
 var IN_PROCESS_TIMEOUT_MS = 0;
 var PROJECT_KEY_HEX_LEN = 16;
-var SCHEMA_VERSION = 11;
+var CHUNK_SPAN_SCAN_SHARE = 4;
+var SCHEMA_VERSION = 12;
 var PROJECTS_DIR_NAME = "projects";
 var DB_FILE_NAME = "context.db";
 var GIT_DIR_NAME = ".git";
@@ -186,6 +189,8 @@ var WORKSPACE_FOLDER_FLAG = "--workspace-folder";
 var EXEC_LANGUAGES = Object.freeze(["shell", "powershell", "javascript", "typescript", "python"]);
 var SHELL_FAMILY = Object.freeze(["sh", "bash", "zsh", "dash", "ksh", "fish"]);
 var PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD";
+var WIN_APP_ALIAS_DIR = "windowsapps";
+var APP_ALIAS_PROBE_TIMEOUT_MS = 5e3;
 var SOURCE_LABEL_MAX_CHARS = 80;
 var PLAIN_OUTPUT_ENV = Object.freeze({ NO_COLOR: "1", FORCE_COLOR: "0" });
 var RUN_USAGE_LINE = "Usage: run.mjs <base64>";
@@ -199,6 +204,10 @@ var RUN_WRAPPER_AGENT = "claude-code";
 var RUN_SESSION_PREFIX = "mcp:";
 var HOST_SESSION_ENV = Object.freeze({ "claude-code": "CLAUDE_CODE_SESSION_ID" });
 var HOST_SESSION_META = Object.freeze({ zcode: "session_id" });
+var HOST_MESSAGE_TAGS = Object.freeze({
+  "claude-code": Object.freeze(["task-notification", "agent-message", "cross-session-message", "system-reminder", "system-note", "relay", "wake"])
+});
+var HOST_PID_ENV = Object.freeze({ "claude-code": "CLAUDE_PID" });
 var NODE_MIN = "24.15.0";
 var DATA_ROOT = "~/.context-mode";
 var DATA_DIR_ENV = "CONTEXT_MODE_DATA_DIR";
@@ -229,6 +238,7 @@ var DENY_RUN_HERE_LINE = "Run it here instead; the full output is indexed and on
 var DENY_TOOL_LABEL = "Tool: ";
 var DENY_INTENT_DEFAULT = "state what you need";
 var DENY_EXEC_TOOL = "ctx_execute";
+var ROUTE_TOOLS = Object.freeze(["ctx_search", DENY_EXEC_TOOL]);
 var DENY_WEBFETCH_TOOLS = Object.freeze(["ctx_index", "ctx_search"]);
 var USER_DENY_REASON_PREFIX = "Blocked by security policy: matches deny pattern ";
 var USER_ASK_REASON_PREFIX = "context-mode: this call matches your ask rule ";
@@ -247,9 +257,9 @@ var HOOK_FAIL_TOOLS = Object.freeze({
   fetch: Object.freeze(["WebFetch", "web_fetch", "fetch"])
 });
 var HOOK_FAIL_REDIRECT = Object.freeze({
-  read: "Read the file in parts with offset and limit, or process it with ctx_execute(language, code); only what you print comes back.",
-  shell: "Run the command with ctx_execute(language, code) or ctx_batch instead; only the part that matches your intent comes back.",
-  grep: "Search with ctx_execute(language, code), or index the files with ctx_index and query them with ctx_search.",
+  read: 'Read it in parts with offset and limit, or call ctx_execute({language:"shell",code:"head -50 FILE"}); print only the answer.',
+  shell: 'Call ctx_execute({language:"shell",code:"ls"}) or ctx_batch instead; only the part that matches your intent comes back.',
+  grep: 'Call ctx_execute({language:"shell",code:"grep -rn x ."}), or ctx_index the files and query ctx_search.',
   fetch: "Index the URL with ctx_index and query it with ctx_search."
 });
 var BOUNDED_COMMANDS = Object.freeze(["pwd", "whoami", "uname", "id", "realpath", "ln"]);
@@ -273,6 +283,7 @@ var INLINE_HTTP_CALLS = Object.freeze(["requests.get(", "requests.post(", "reque
 var SHELL_DUMP_COMMANDS = Object.freeze(["cat", "head", "tail", "sed", "less", "jq", "bat", "more"]);
 var DUMP_COUNT_COMMANDS = Object.freeze(["head", "tail"]);
 var DUMP_COUNT_FLAGS = Object.freeze(["-n", "-c", "--lines", "--bytes"]);
+var DUMP_BYTE_FLAGS = Object.freeze(["-c", "--bytes"]);
 var SED_COMMAND = "sed";
 var SED_QUIET_FLAGS = Object.freeze(["-n", "--quiet", "--silent"]);
 var JQ_COMMAND = "jq";
@@ -359,7 +370,7 @@ var REPORT_POINTER = `ctx_search({queries:["FAIL","PASS","UNKNOWN"], source:${JS
 var GIT_LS_REMOTE_TAG_ARGS = Object.freeze(["--tags", "--refs"]);
 var RELEASE_TAG_PATTERN = "v*";
 var D1_GIT_CHECK_FIX = `git ls-remote --tags --refs ${RELEASE_REPO_URL} "${RELEASE_TAG_PATTERN}"`;
-var D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org`;
+var D2_NODE_FIX = `nvm install ${NODE_MIN.split(".")[0]}, or install it from https://nodejs.org; put it first on PATH, then restart the agent`;
 var D3_PARTS = Object.freeze(["MCP entry", "hook entries", "hook timeout"]);
 var AGENT_HOME_DIR = Object.freeze({
   "claude-code": [".claude"],
@@ -489,7 +500,8 @@ var CODEX_FEATURES_HOOKS_KEY = Object.freeze(["features", "hooks"]);
 var DB_SIBLING_SUFFIXES = Object.freeze(["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]);
 var UPGRADE_HOST_COMMAND = Object.freeze({
   "claude-code": "claude plugin marketplace update context-mode && claude plugin update context-mode@context-mode",
-  codex: "codex plugin marketplace upgrade context-mode",
+  codex: "codex plugin marketplace upgrade context-mode && context-mode setup --agents codex",
+  // #1599: setup writes the hook trust Codex asks again
   gemini: "gemini extensions update context-mode",
   qwen: "qwen extensions update context-mode",
   pi: "pi update --extensions",
@@ -499,7 +511,8 @@ var UPGRADE_HOST_COMMAND = Object.freeze({
   "copilot-cli": "npm i -g context-mode && context-mode setup --agents copilot-cli",
   vscode: "npm i -g context-mode && context-mode setup --agents vscode",
   kiro: "npm i -g context-mode && context-mode setup --agents kiro",
-  zcode: "npm i -g context-mode && context-mode setup --agents zcode"
+  zcode: "zcode plugins update context-mode@context-mode"
+  // #1598: the marketplace plugin ZCode loads
 });
 var V1_SCRIPT_NAMES = Object.freeze([
   "afteragentresponse.mjs",
@@ -529,6 +542,8 @@ var V1_CODEX_SCRIPT_NAMES = Object.freeze([
 var V1_CACHE_HEAL_EXTS = Object.freeze([".mjs", ".sh"]);
 var V1_PI_PACKAGE = "npm:context-mode";
 var PI_NPM_UPDATE_ARGS = Object.freeze(["update", V1_PI_PACKAGE]);
+var OMP_MARKET_ID = "context-mode@context-mode";
+var OMP_MARKET_INSTALL = "omp plugin install " + OMP_MARKET_ID;
 var OPENCODE_CACHE_HOME_SEGS = Object.freeze([".cache"]);
 var CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR";
 var CODEX_HOME_ENV = "CODEX_HOME";
@@ -689,9 +704,9 @@ function canonicalName(name, ownPrefix) {
   if (name.startsWith(ownPrefix)) return name.slice(ownPrefix.length);
   if (!name.startsWith(MCP_PREFIX)) return name;
   const rest = name.slice(MCP_PREFIX.length);
-  const sep3 = rest.indexOf(MCP_SEP);
-  if (sep3 < 0) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP.length);
+  const sep4 = rest.indexOf(MCP_SEP);
+  if (sep4 < 0) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP.length);
 }
 function outputOf(resp) {
   if (resp === void 0) return "";
@@ -761,14 +776,14 @@ function isGrepContent(resp) {
   return (r.mode === "content" || r.mode === "count") && typeof r.content === "string";
 }
 function blocksOf(resp) {
-  const parts = [];
+  const parts2 = [];
   let keep = false;
   for (const b of resp) {
     const blk = typeof b === "object" && b !== null ? b : {};
-    if (blk.type === "text" && typeof blk.text === "string") parts.push(blk.text);
+    if (blk.type === "text" && typeof blk.text === "string") parts2.push(blk.text);
     else keep = true;
   }
-  return { text: parts.join("\n"), keep };
+  return { text: parts2.join("\n"), keep };
 }
 function readResult(resp) {
   const text = outputOf(resp);
@@ -963,8 +978,8 @@ function readResult2(resp) {
   return info;
 }
 function hasMediaPart(llm) {
-  const parts = Array.isArray(llm) ? llm : [llm];
-  return parts.some((p) => typeof p === "object" && p !== null && (Object.hasOwn(p, "inlineData") || Object.hasOwn(p, "fileData")));
+  const parts2 = Array.isArray(llm) ? llm : [llm];
+  return parts2.some((p) => typeof p === "object" && p !== null && (Object.hasOwn(p, "inlineData") || Object.hasOwn(p, "fileData")));
 }
 var URL_STARTS = ["https://", "http://"];
 var URL_TRAIL = `.,;:!?)]}>'"`;
@@ -1081,11 +1096,15 @@ var NATIVE_EVENTS = {
   preToolUse: { event: "PreToolUse", casing: "camel", failure: false },
   postToolUse: { event: "PostToolUse", casing: "camel", failure: false },
   postToolUseFailure: { event: "PostToolUse", casing: "camel", failure: true },
+  // D-1583-COPILOT-PRECOMPACT-1 (#1583): preCompact {sessionId, cwd, transcriptPath, trigger, customInstructions} is the
+  // host's one compaction event (docs.github.com/en/copilot/reference/hooks-configuration); it sets the pending flag.
+  preCompact: { event: "PreCompact", casing: "camel", failure: false },
   SessionStart: { event: "SessionStart", casing: "snake", failure: false },
   UserPromptSubmit: { event: "UserPromptSubmit", casing: "snake", failure: false },
   PreToolUse: { event: "PreToolUse", casing: "snake", failure: false },
   PostToolUse: { event: "PostToolUse", casing: "snake", failure: false },
-  PostToolUseFailure: { event: "PostToolUse", casing: "snake", failure: true }
+  PostToolUseFailure: { event: "PostToolUse", casing: "snake", failure: true },
+  PreCompact: { event: "PreCompact", casing: "snake", failure: false }
 };
 var COPILOT_SOURCES = { startup: "startup", resume: "resume", new: "startup" };
 var KEYS = {
@@ -1125,23 +1144,28 @@ var RESULT_KEYS = {
   camel: { type: "resultType", text: "textResultForLlm" },
   snake: { type: "result_type", text: "text_result_for_llm" }
 };
-function readResult3(v, casing, failure) {
+function readResult3(v, casing, failure, error) {
   const k = RESULT_KEYS[casing];
   const r = isRecord(v) ? v : {};
-  const text = typeof r[k.text] === "string" ? r[k.text] : "";
+  const text = typeof r[k.text] === "string" ? r[k.text] : failure && typeof error === "string" ? error : "";
   const isError = failure || typeof r[k.type] === "string" && r[k.type] !== RESULT_SUCCESS;
   return { isError, bytes: Buffer.byteLength(text), text };
 }
 var EVENT_BY_KEY = [
-  ["toolResult", "postToolUse"],
-  ["toolName", "preToolUse"],
-  ["prompt", "userPromptSubmitted"],
-  ["source", "sessionStart"]
+  [["toolResult"], "postToolUse"],
+  [["toolName", "error"], "postToolUseFailure"],
+  [["toolName"], "preToolUse"],
+  [["prompt"], "userPromptSubmitted"],
+  [["source"], "sessionStart"],
+  [["trigger"], "preCompact"]
 ];
+function eventByKey(raw, rows) {
+  return rows.find(([keys]) => keys.every((key) => Object.hasOwn(raw, key)))?.[1];
+}
 function eventName(raw) {
   if (typeof raw.hookEventName === "string") return raw.hookEventName;
   if (raw.hook_event_name !== void 0) return raw.hook_event_name;
-  return EVENT_BY_KEY.find(([key]) => Object.hasOwn(raw, key))?.[1];
+  return eventByKey(raw, EVENT_BY_KEY);
 }
 function decode5(raw) {
   if (!isRecord(raw)) throw new Error("copilot-cli: hook payload is not a JSON object");
@@ -1158,7 +1182,7 @@ function decode5(raw) {
     const tool = { name: toolName, canonicalName: canonicalName3(toolName), input: viewRange(toolName, readArgs(raw[k.args])) };
     ev.tool = tool;
   }
-  if (event === "PostToolUse") ev.result = readResult3(raw[k.result], native.casing, native.failure);
+  if (event === "PostToolUse") ev.result = readResult3(raw[k.result], native.casing, native.failure, raw.error);
   return ev;
 }
 var EMPTY3 = { stdout: "", exitCode: 0 };
@@ -1201,9 +1225,9 @@ function canonicalName4(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL4, name)) return NATIVE_TO_CANONICAL4[name];
   if (!name.startsWith(MCP_PREFIX2)) return name;
   const rest = name.slice(MCP_PREFIX2.length);
-  const sep3 = rest.indexOf(MCP_SEP2);
-  if (sep3 <= 0 || sep3 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP2.length);
+  const sep4 = rest.indexOf(MCP_SEP2);
+  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP2.length);
 }
 var isNum2 = (v) => typeof v === "number" && Number.isFinite(v);
 function policyInput(name, canonical, input) {
@@ -1230,19 +1254,22 @@ function readResult4(resp) {
   const isError = typeof resp === "object" && resp !== null && resp.is_error === true;
   return { isError, bytes: Buffer.byteLength(text), text };
 }
+var CAMEL_FAILURE = "postToolUseFailure";
 var CAMEL_EVENTS = {
   sessionStart: "SessionStart",
   userPromptSubmitted: "UserPromptSubmit",
   preToolUse: "PreToolUse",
   postToolUse: "PostToolUse",
+  [CAMEL_FAILURE]: "PostToolUse",
   preCompact: "PreCompact"
 };
 var EVENT_BY_KEY2 = [
-  ["toolResult", "postToolUse"],
-  ["toolName", "preToolUse"],
-  ["prompt", "userPromptSubmitted"],
-  ["source", "sessionStart"],
-  ["trigger", "preCompact"]
+  [["toolResult"], "postToolUse"],
+  [["toolName", "error"], CAMEL_FAILURE],
+  [["toolName"], "preToolUse"],
+  [["prompt"], "userPromptSubmitted"],
+  [["source"], "sessionStart"],
+  [["trigger"], "preCompact"]
 ];
 var SESSION_SOURCES = { new: "startup", startup: "startup", resume: "resume" };
 var RESULT_SUCCESS2 = "success";
@@ -1259,10 +1286,10 @@ function readArgs2(v) {
     return {};
   }
 }
-function readCamelResult(v) {
+function readCamelResult(v, failure, error) {
   const r = isRecord2(v) ? v : {};
-  const text = typeof r.textResultForLlm === "string" ? r.textResultForLlm : "";
-  return { isError: typeof r.resultType === "string" && r.resultType !== RESULT_SUCCESS2, bytes: Buffer.byteLength(text), text };
+  const text = typeof r.textResultForLlm === "string" ? r.textResultForLlm : failure && typeof error === "string" ? error : "";
+  return { isError: failure || typeof r.resultType === "string" && r.resultType !== RESULT_SUCCESS2, bytes: Buffer.byteLength(text), text };
 }
 function decodeCamel(p, name) {
   const event = typeof name === "string" ? CAMEL_EVENTS[name] ?? VSCODE_EVENTS.find((e) => e === name) : void 0;
@@ -1275,7 +1302,7 @@ function decodeCamel(p, name) {
     const canonical = canonicalName4(toolName);
     ev.tool = { name: toolName, canonicalName: canonical, input: policyInput(toolName, canonical, readArgs2(p.toolArgs)) };
   }
-  if (event === "PostToolUse") ev.result = readCamelResult(p.toolResult);
+  if (event === "PostToolUse") ev.result = readCamelResult(p.toolResult, name === CAMEL_FAILURE, p.error);
   return ev;
 }
 function decode6(raw) {
@@ -1283,7 +1310,7 @@ function decode6(raw) {
   const p = raw;
   if (p.hookEventName !== void 0) return decodeCamel(p, p.hookEventName);
   if (p.hook_event_name === void 0) {
-    const byKey = EVENT_BY_KEY2.find(([key]) => Object.hasOwn(p, key))?.[1];
+    const byKey = EVENT_BY_KEY2.find(([keys]) => keys.every((key) => Object.hasOwn(p, key)))?.[1];
     if (byKey === void 0) throw new Error("vscode: missing required field hook_event_name");
     return decodeCamel(p, byKey);
   }
@@ -1332,9 +1359,9 @@ function canonicalName5(name) {
   if (Object.hasOwn(NATIVE_TO_CANONICAL5, name)) return NATIVE_TO_CANONICAL5[name];
   if (!name.startsWith(MCP_PREFIX3)) return name;
   const rest = name.slice(MCP_PREFIX3.length);
-  const sep3 = rest.indexOf(MCP_SEP3);
-  if (sep3 <= 0 || sep3 === rest.length - 1) return name;
-  return "mcp:" + rest.slice(0, sep3) + ":" + rest.slice(sep3 + MCP_SEP3.length);
+  const sep4 = rest.indexOf(MCP_SEP3);
+  if (sep4 <= 0 || sep4 === rest.length - 1) return name;
+  return "mcp:" + rest.slice(0, sep4) + ":" + rest.slice(sep4 + MCP_SEP3.length);
 }
 function readResult5(resp) {
   const text = resp === void 0 ? "" : typeof resp === "string" ? resp : JSON.stringify(resp);
@@ -1381,7 +1408,17 @@ function encode7(ev, d, _extra) {
 var TOOL_NAME_PREFIX8 = "mcp__context-mode__";
 var PLUGIN_TOOL_NAME_PREFIX = "mcp__plugin_context-mode_context-mode__";
 var ZCODE_SOURCES = { startup: "startup", resume: "resume", clear: "clear", compact: "compact" };
-var TWINS = { hook_event_name: "hookEventName", session_id: "sessionId" };
+var TWINS = {
+  hook_event_name: "hookEventName",
+  session_id: "sessionId",
+  tool_name: "toolName",
+  tool_input: "toolInput",
+  tool_response: "toolResponse",
+  tool_use_id: "toolUseId",
+  transcript_path: "transcriptPath",
+  agent_type: "agentType",
+  agent_id: "agentId"
+};
 var FAILURE_EVENT3 = "PostToolUseFailure";
 function decode8(raw) {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error("zcode: hook payload is not a JSON object");
@@ -1440,6 +1477,7 @@ function decode9(raw) {
     if (typeof p.toolCallId === "string") ev.tool.callId = p.toolCallId;
   }
   if (row.event === "PostToolUse") ev.result = readResult6(p);
+  if (p.ctxTools === false) ev.ctxTools = false;
   if (typeof p.turn === "number") ev.turn = p.turn;
   return ev;
 }
@@ -1620,7 +1658,8 @@ var ADAPTERS = Object.freeze([
     nativeTools: { shell: [...SHELL_TOOL_NAMES2] },
     execReadOnlyHint: false,
     // D-PWSH-DUMP-1
-    eventMap: { SessionStart: "sessionStart", UserPromptSubmit: "userPromptSubmitted", PreToolUse: "preToolUse", PostToolUse: "postToolUse" },
+    // D-1583-COPILOT-PRECOMPACT-1 (#1583): preCompact sets the pending flag, as on vscode (D-M3-A4-1).
+    eventMap: { SessionStart: "sessionStart", UserPromptSubmit: "userPromptSubmitted", PreToolUse: "preToolUse", PostToolUse: "postToolUse", PreCompact: "preCompact" },
     compactDelivery: "pending-flag",
     compactSummary: "none",
     hookTimeoutMs: HOOK_TIMEOUT_MS,
@@ -1768,8 +1807,8 @@ function getAdapter(id) {
 
 // src/core/contracts/errors.ts
 var ERROR_TEXT = Object.freeze({
-  NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have <v>. Fix: nvm install 24, or install it from https://nodejs.org.",
-  // #1328 D-NODE-OLD-1
+  NODE_TOO_OLD: "Context Mode needs Node 24.15.0 or newer; you have <v> (<file>). Fix: nvm install 24, or install it from https://nodejs.org; put it first on PATH, then restart the agent.",
+  // #1328 D-NODE-OLD-1, #1530 D-1530-NODE-FILE-1
   NO_SQLITE: "node:sqlite failed to load. Fix: run ctx_doctor.",
   DB_GONE: "context.db is gone and its WAL file is still in place. Fix: run ctx_doctor once; it keeps the WAL file in a dated folder and starts a new index.",
   // D-ORPHAN-WAL-1
@@ -1786,8 +1825,12 @@ var ERROR_TEXT = Object.freeze({
   INVALID_ARGS: "Invalid argument <field>. Fix: <action>.",
   ONE_OF_INPUT: "Pass exactly one of <names>. Fix: drop the extra field.",
   SPAWN_FAILED: "Failed to start the process: <detail>. Fix: check the command and PATH.",
+  KILLED_BY_SIGNAL: "Killed by signal <sig>: the process started and the signal ended it. Fix: check what sent <sig> (the command itself, a memory limit or a timeout tool); the command and PATH are fine.",
+  // #1605 D-1605-BATCH-SIGNAL-1
   DB_CORRUPT: "context.db failed integrity_check. Fix: run ctx_doctor.",
   SCHEMA_STALE: "context.db schema is version <found>, expected <want>. Fix: run ctx_doctor.",
+  STORE_MIGRATING: "context.db moves from schema version <found> to <want> after this reply. Fix: call the tool again in a moment.",
+  // #1597 D-1597-REBUILD-DEFER-1
   NO_GIT_DIR: "No git repository at <path>. Fix: run context-mode inside a git repository.",
   NO_HOME: "Env var <name> is not set. Fix: set <name> to your home directory.",
   PLUGIN_ROOT_MISSING: "Plugin root for <agent> not found at <path>. Fix: run ctx_upgrade.",
@@ -1962,25 +2005,33 @@ CREATE INDEX IF NOT EXISTS idx_events_session_seq_state ON events(session_id, se
 var DDL_V11 = `
 CREATE INDEX IF NOT EXISTS idx_events_worktree_seq ON events(worktree, seq, session_id, kind);
 `;
+var DDL_V12 = `
+ALTER TABLE sources ADD COLUMN chunk_lo INTEGER;
+ALTER TABLE sources ADD COLUMN chunk_hi INTEGER;
+UPDATE sources SET chunk_lo = g.lo, chunk_hi = g.hi
+  FROM (SELECT source_id, MIN(rowid) AS lo, MAX(rowid) AS hi FROM chunks GROUP BY source_id) AS g
+  WHERE g.source_id = sources.id;
+`;
 var MIGRATIONS = [
   { version: 1, sql: DDL },
   { version: 2, sql: DDL_V2 },
-  { version: 3, sql: DDL_V3 },
-  { version: 4, sql: DDL_V4 },
+  { version: 3, sql: DDL_V3, rebuildsRows: true },
+  { version: 4, sql: DDL_V4, rebuildsRows: true },
   { version: 5, sql: DDL_V5 },
   { version: 6, sql: DDL_V6 },
   { version: 7, sql: DDL_V7 },
   { version: 8, sql: DDL_V8 },
   { version: 9, sql: DDL_V9 },
   { version: 10, sql: DDL_V10, indexesRows: true },
-  { version: 11, sql: DDL_V11, indexesRows: true }
+  { version: 11, sql: DDL_V11, indexesRows: true },
+  { version: 12, sql: DDL_V12, indexesRows: true }
 ];
 function targetVersion(fromVersion, inCall) {
   if (!inCall) return SCHEMA_VERSION2;
   let to = fromVersion;
   for (const step of MIGRATIONS) {
     if (step.version <= fromVersion) continue;
-    if (step.indexesRows === true) break;
+    if (step.indexesRows === true || step.rebuildsRows === true) break;
     to = step.version;
   }
   return to;
@@ -1993,15 +2044,18 @@ function applyMigrations(db, fromVersion, opts) {
   if (fromVersion > SCHEMA_VERSION2) {
     throw new CtxError("SCHEMA_STALE", { found: fromVersion, want: SCHEMA_VERSION2 });
   }
-  const to = targetVersion(fromVersion, opts?.inCall === true);
-  if (to === fromVersion) return;
+  const inCall = opts?.inCall === true;
+  if (targetVersion(fromVersion, inCall) === fromVersion) return;
   db.exec(PRAGMAS);
   db.exec("BEGIN IMMEDIATE");
   try {
+    const at2 = opts?.privateFile === true ? fromVersion : Number(db.prepare("PRAGMA user_version").get().user_version);
+    if (at2 > SCHEMA_VERSION2) throw new CtxError("SCHEMA_STALE", { found: at2, want: SCHEMA_VERSION2 });
+    const to = targetVersion(at2, inCall);
     for (const step of MIGRATIONS) {
-      if (step.version > fromVersion && step.version <= to) db.exec(step.sql);
+      if (step.version > at2 && step.version <= to) db.exec(step.sql);
     }
-    db.exec(`PRAGMA user_version = ${to}`);
+    if (to !== at2) db.exec(`PRAGMA user_version = ${to}`);
     db.exec("COMMIT");
   } catch (err) {
     if (db.isTransaction) db.exec("ROLLBACK");
@@ -2010,10 +2064,10 @@ function applyMigrations(db, fromVersion, opts) {
 }
 
 // src/core/store/open-read.ts
-function openReadOnlyHandle(sqlite, path3, opts = {}) {
+function openReadOnlyHandle(sqlite, path4, opts = {}) {
   const bun = "bun" in opts ? opts.bun : process.versions.bun;
-  if (bun === void 0) return new sqlite.DatabaseSync(path3, { timeout: DB_TIMEOUT_MS, readOnly: true });
-  const raw = new sqlite.DatabaseSync(path3, { timeout: DB_TIMEOUT_MS });
+  if (bun === void 0) return new sqlite.DatabaseSync(path4, { timeout: DB_TIMEOUT_MS, readOnly: true });
+  const raw = new sqlite.DatabaseSync(path4, { timeout: DB_TIMEOUT_MS });
   if (opts.queryOnly !== false) raw.exec("PRAGMA query_only = ON");
   return raw;
 }
@@ -2021,11 +2075,11 @@ function openReadOnlyHandle(sqlite, path3, opts = {}) {
 // src/core/store/deferred.ts
 var pending = /* @__PURE__ */ new Map();
 var running = /* @__PURE__ */ new Map();
-function markPending(path3, version) {
-  pending.set(path3, version);
+function markPending(path4, version) {
+  pending.set(path4, version);
 }
-function settled(path3) {
-  return running.get(path3);
+function settled(path4) {
+  return running.get(path4);
 }
 
 // src/core/store/db.ts
@@ -2064,11 +2118,11 @@ function readUserVersion(raw) {
 function errCode(err) {
   return err.code ?? "";
 }
-function publishWithoutLink(tmp, path3) {
-  const claim = path3 + DB_PUBLISH_CLAIM_SUFFIX;
+function publishWithoutLink(tmp, path4) {
+  const claim = path4 + DB_PUBLISH_CLAIM_SUFFIX;
   const start = Date.now();
   for (; ; ) {
-    if (existsSync(path3)) return;
+    if (existsSync(path4)) return;
     try {
       mkdirSync(claim);
     } catch (err) {
@@ -2082,39 +2136,39 @@ function publishWithoutLink(tmp, path3) {
       throw new Error(`context.db was not published within ${DB_TIMEOUT_MS} ms: ${claim} was held; open again`);
     }
     try {
-      if (!existsSync(path3)) renameSync(tmp, path3);
+      if (!existsSync(path4)) renameSync(tmp, path4);
     } finally {
       rmSync(claim, { recursive: true, force: true });
     }
     return;
   }
 }
-function createAtomically(sqlite, path3) {
+function createAtomically(sqlite, path4) {
   const { randomUUID: randomUUID2 } = process.getBuiltinModule("node:crypto");
-  const tmp = path3 + "." + randomUUID2() + DB_TMP_SUFFIX;
+  const tmp = path4 + "." + randomUUID2() + DB_TMP_SUFFIX;
   try {
     const raw = new sqlite.DatabaseSync(tmp, { timeout: DB_TIMEOUT_MS });
     try {
-      applyMigrations(raw, 0);
+      applyMigrations(raw, 0, { privateFile: true });
     } finally {
       raw.close();
     }
     try {
-      linkSync(tmp, path3);
+      linkSync(tmp, path4);
     } catch (err) {
       const code = errCode(err);
-      if (DB_LINK_DENIED_CODES.includes(code)) publishWithoutLink(tmp, path3);
+      if (DB_LINK_DENIED_CODES.includes(code)) publishWithoutLink(tmp, path4);
       else if (code !== "EEXIST") throw err;
     }
   } finally {
     for (const suffix of ["", DB_WAL_SUFFIX, DB_SHM_SUFFIX]) rmSync(tmp + suffix, { force: true });
   }
 }
-function openWritable(sqlite, path3, inCall) {
+function openWritable(sqlite, path4, inCall) {
   let raw = null;
   try {
-    if (!existsSync(path3)) createAtomically(sqlite, path3);
-    raw = new sqlite.DatabaseSync(path3, { timeout: DB_TIMEOUT_MS });
+    if (!existsSync(path4)) createAtomically(sqlite, path4);
+    raw = new sqlite.DatabaseSync(path4, { timeout: DB_TIMEOUT_MS });
     applyMigrations(raw, readUserVersion(raw), { inCall });
     return raw;
   } catch (err) {
@@ -2122,8 +2176,8 @@ function openWritable(sqlite, path3, inCall) {
     throw err;
   }
 }
-function openReadOnly(sqlite, path3) {
-  const raw = openReadOnlyHandle(sqlite, path3);
+function openReadOnly(sqlite, path4) {
+  const raw = openReadOnlyHandle(sqlite, path4);
   try {
     const found = readUserVersion(raw);
     if (!readable(found)) throw new CtxError("SCHEMA_STALE", { found, want: SCHEMA_VERSION });
@@ -2134,29 +2188,33 @@ function openReadOnly(sqlite, path3) {
   }
 }
 async function openDb(project, opts) {
-  if (isBelow(process.version, NODE_MIN)) throw new CtxError("NODE_TOO_OLD", { v: process.version });
+  if (isBelow(process.version, NODE_MIN)) throw new CtxError("NODE_TOO_OLD", { v: process.version, file: process.execPath });
   const sqlite = await loadSqlite();
   mkdirSync(project.projectDir, { recursive: true });
-  const path3 = project.dbPath;
+  const path4 = project.dbPath;
   const inCall = opts?.inCall === true && opts.readOnly !== true;
-  if (inCall) await settled(path3);
-  const sibling = existsSync(path3 + DB_WAL_SUFFIX) || existsSync(path3 + DB_SHM_SUFFIX);
-  if (sibling && !existsSync(path3)) {
+  if (inCall) await settled(path4);
+  const sibling = existsSync(path4 + DB_WAL_SUFFIX) || existsSync(path4 + DB_SHM_SUFFIX);
+  if (sibling && !existsSync(path4)) {
     throw new CtxError("DB_GONE");
   }
   try {
     let raw;
     if (opts?.readOnly === true) {
-      if (!existsSync(path3)) openWritable(sqlite, path3, false).close();
-      raw = openReadOnly(sqlite, path3);
+      if (!existsSync(path4)) openWritable(sqlite, path4, false).close();
+      raw = openReadOnly(sqlite, path4);
     } else {
-      raw = openWritable(sqlite, path3, opts?.inHook === true || inCall);
-      if (inCall) {
+      raw = openWritable(sqlite, path4, opts?.inHook === true || inCall);
+      if (inCall || opts?.inHook === true) {
         const at2 = readUserVersion(raw);
-        if (at2 < SCHEMA_VERSION) markPending(path3, at2);
+        if (inCall && at2 < SCHEMA_VERSION) markPending(path4, at2);
+        if (!readable(at2)) {
+          raw.close();
+          throw new CtxError("STORE_MIGRATING", { found: at2, want: SCHEMA_VERSION });
+        }
       }
     }
-    return { raw, projectKey: project.projectKey, path: path3, ...opts?.readOnly === true ? { readOnly: true } : {} };
+    return { raw, projectKey: project.projectKey, path: path4, ...opts?.readOnly === true ? { readOnly: true } : {} };
   } catch (err) {
     if (isCorrupt(err)) throw new CtxError("DB_CORRUPT");
     throw err;
@@ -3885,14 +3943,49 @@ function insertChunks(db, id, src, chunks) {
     withWrite(db, (h) => {
       const ins = h.raw.prepare(INSERT_CHUNK);
       const tri = h.raw.prepare(INSERT_TRI);
+      let lo = Number.MAX_SAFE_INTEGER;
+      let hi = 0;
       for (const c of rows) {
         const title = c.title ?? "";
         const rid = ins.run(id, src.sessionId, src.worktree, src.agent, c.ord, c.text, title).lastInsertRowid;
         tri.run(rid, c.text, title);
+        const r = Number(rid);
+        if (r < lo) lo = r;
+        if (r > hi) hi = r;
       }
+      if (rows.length > 0 && hasChunkSpan(h.raw)) h.raw.prepare(CHUNK_SPAN_SET).run(lo, lo, hi, hi, id);
     });
   }
 }
+var CHUNK_SPAN_SET = "UPDATE sources SET chunk_lo = min(coalesce(chunk_lo, ?), ?), chunk_hi = max(coalesce(chunk_hi, ?), ?) WHERE id = ?";
+var CHUNK_SPAN_OF = "SELECT chunk_lo AS lo, chunk_hi AS hi, chunk_count AS n, (SELECT coalesce(sum(chunk_count), 0) FROM sources) AS total FROM sources WHERE id = ?";
+var CHUNKS_IN_SPAN = `
+WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi)
+SELECT c.ord, c.body FROM span CROSS JOIN chunks c ON c.rowid = span.rid
+WHERE c.source_id = :id ORDER BY CAST(c.ord AS INTEGER)`;
+var CHUNKS_OF = "SELECT ord, body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)";
+var spanColumn = /* @__PURE__ */ new WeakMap();
+function hasChunkSpan(raw) {
+  let has2 = spanColumn.get(raw);
+  if (has2 === void 0) {
+    has2 = raw.prepare("SELECT 1 AS x FROM pragma_table_info('sources') WHERE name = 'chunk_lo'").get() !== void 0;
+    spanColumn.set(raw, has2);
+  }
+  return has2;
+}
+function sourceChunkRows(raw, id) {
+  if (hasChunkSpan(raw)) {
+    const span = raw.prepare(CHUNK_SPAN_OF).get(id);
+    if (span !== void 0 && span.lo !== null && span.hi !== null && (Number(span.hi) - Number(span.lo) + 1) * CHUNK_SPAN_SCAN_SHARE <= Number(span.total)) {
+      const rows = raw.prepare(CHUNKS_IN_SPAN).all({ lo: span.lo, hi: span.hi, id });
+      if (rows.length === Number(span.n)) return rows;
+    }
+  }
+  return raw.prepare(CHUNKS_OF).all(id);
+}
+var SPAN_ROWS = "WITH RECURSIVE span(rid) AS (SELECT :lo UNION ALL SELECT rid + 1 FROM span WHERE rid < :hi) SELECT rid FROM span";
+var TRI_DELETE_SPAN = "INSERT INTO chunks_tri(chunks_tri, rowid, body, title) SELECT 'delete', c.rowid, c.body, c.title FROM (" + SPAN_ROWS + ") AS s CROSS JOIN chunks c ON c.rowid = s.rid WHERE c.source_id = :id";
+var CHUNK_DELETE_SPAN = "DELETE FROM chunks WHERE rowid IN (" + SPAN_ROWS + ") AND source_id = :id";
 function toMatch(q) {
   const words2 = [];
   let cur = "";
@@ -3911,6 +4004,18 @@ function toMatchAny(q) {
   const terms = new Set(toMatch(q).split(" ").filter((t) => t !== ""));
   return [...terms].join(" OR ");
 }
+var CJK_SCAN = `
+SELECT c.rowid AS rid, c.source_id AS source_id, c.session_id AS session_id, c.worktree AS worktree, c.ord AS ord,
+       (SELECT COUNT(*) FROM json_each(:words) w WHERE instr(c.body, w.value) > 0) = json_array_length(:words) AS full
+FROM chunks c JOIN sources s ON s.id = c.source_id
+WHERE EXISTS (SELECT 1 FROM json_each(:words) w WHERE instr(c.body, w.value) > 0)
+  AND (:scope <> 'session' OR c.session_id = :session_id)
+  AND (:scope <> 'worktree' OR c.worktree = :worktree)
+  AND (:source IS NULL OR s.label = :source)
+  AND (:ids IS NULL OR s.id IN (SELECT value FROM json_each(:ids)))
+  ${NOT_RAW}
+ORDER BY (c.session_id = :session_id) DESC, (c.worktree = :worktree) DESC, full DESC, c.source_id DESC, c.ord ASC
+LIMIT :cap`;
 var TL_SCOPE = `
     AND (:scope <> 'session' OR session_id = :session_id)
     AND (:scope <> 'worktree' OR worktree = :worktree)`;
@@ -4011,27 +4116,32 @@ var rankClock = { deadline: Number.POSITIVE_INFINITY, stopped: false };
 var RANK_STOPPED = new Error("queryUnits: ranking past its deadline");
 
 // src/core/index/select.ts
-var READ_CHUNKS = "SELECT ord, body FROM chunks WHERE source_id = ?";
 var READ_LABEL = "SELECT label FROM sources WHERE id = ?";
 var SEP = "\n";
 var SEP_BYTES = 1;
-function selectChunks(db, sourceId, intent, budget) {
-  const rows = db.raw.prepare(READ_CHUNKS).all(sourceId);
+function selectChunks(db, sourceId, intent, budget, opts = {}) {
+  const rows = sourceChunkRows(db.raw, sourceId);
   if (rows.length === 0) return { text: "", more: null };
   const chunks = rows.map((r) => ({ ord: Number(r.ord), text: r.body, bytes: Buffer.byteLength(r.body, "utf8") }));
   const row = db.raw.prepare(READ_LABEL).get(sourceId);
-  return select(chunks, intent, budget, row?.label);
+  return select(chunks, intent, budget, row?.label, void 0, opts);
 }
-function select(chunks, intent, budget, label, rankQuery) {
+function select(chunks, intent, budget, label, rankQuery, opts = {}) {
   if (chunks.length === 0) return { text: "", more: null };
   const texts = chunks.map((c) => c.text);
-  const scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  let scores = rankQuery === void 0 ? rankTexts(texts, intent) : rankTexts(texts, rankQuery, "any");
+  if (opts.anyWord === true && rankQuery === void 0 && scores.every((x) => x === 0)) scores = rankTexts(texts, intent, "any");
   const order = chunks.map((_, i) => i).sort((a, b) => scores[b] - scores[a] || chunks[b].ord - chunks[a].ord);
   const picked = [];
   let used = 0;
   let skipped = false;
   for (const i of order) {
     const cost = chunks[i].bytes + (picked.length > 0 ? SEP_BYTES : 0);
+    if (picked.length === 0 && i === order[0] && scores[i] > 0 && opts.topBudget !== void 0 && cost > budget && cost <= opts.topBudget) {
+      picked.push(chunks[i]);
+      used += cost;
+      continue;
+    }
     if (used + cost > budget) {
       skipped = true;
       continue;
@@ -4055,14 +4165,14 @@ function bytes(s) {
   return Buffer.byteLength(s, "utf8");
 }
 function sourceText(db, id) {
-  const rows = db.raw.prepare("SELECT body FROM chunks WHERE source_id = ? ORDER BY CAST(ord AS INTEGER)").all(id);
-  const parts = [];
+  const rows = sourceChunkRows(db.raw, id);
+  const parts2 = [];
   for (let i = 0; i < rows.length; i++) {
     const body = rows[i].body;
-    parts.push(body);
-    if (i + 1 < rows.length && !body.endsWith("\n") && bytes(body) < MAX_CHUNK_BYTES - 3) parts.push("\n\n");
+    parts2.push(body);
+    if (i + 1 < rows.length && !body.endsWith("\n") && bytes(body) < MAX_CHUNK_BYTES - 3) parts2.push("\n\n");
   }
-  return parts.join("");
+  return parts2.join("");
 }
 function pageStart(buf, offset) {
   let start = Math.min(offset, buf.length);
@@ -5104,7 +5214,7 @@ function glueEnd(text, from) {
   return text.length;
 }
 function splitArgs(inner) {
-  const parts = [];
+  const parts2 = [];
   let depth = 0;
   let from = 0;
   for (let j = 0; j < inner.length; j++) {
@@ -5118,12 +5228,12 @@ function splitArgs(inner) {
     if (OPENERS.includes(c)) depth++;
     else if (CLOSERS.includes(c)) depth--;
     else if (c === "," && depth === 0) {
-      parts.push(inner.slice(from, j));
+      parts2.push(inner.slice(from, j));
       from = j + 1;
     }
   }
-  parts.push(inner.slice(from));
-  return parts;
+  parts2.push(inner.slice(from));
+  return parts2;
 }
 var isFd = (w) => w !== "" && (w === FD_STAR || [...w].every((ch) => ch >= "0" && ch <= "9"));
 var fresh = () => ({ words: [], toFile: false, chained: false });
@@ -5365,7 +5475,7 @@ function psDumpFiles(script, cwd) {
 import { join as join2 } from "node:path";
 
 // src/core/project/config-dir.ts
-import { basename, dirname, join, posix, resolve as resolve2, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve as resolve2, win32 } from "node:path";
 var { existsSync: existsSync2, mkdirSync: mkdirSync2, readFileSync, readdirSync, realpathSync } = process.getBuiltinModule("node:fs");
 function homeDirOf(env, platform = process.platform) {
   const set = (v) => v !== void 0 && v !== "";
@@ -5403,14 +5513,14 @@ function kiroDirOf(env, home, platform = process.platform) {
   if (!p.isAbsolute(up) && up.split(p.sep)[0] !== "..") return fallback;
   return abs;
 }
-function realOrSelf(path3) {
+function realOrSelf(path4) {
   const tail = [];
-  for (let at2 = path3; ; ) {
+  for (let at2 = path4; ; ) {
     try {
       return join(realpathSync.native(at2), ...tail.reverse());
     } catch {
       const up = dirname(at2);
-      if (up === at2) return path3;
+      if (up === at2) return path4;
       tail.push(basename(at2));
       at2 = up;
     }
@@ -5443,9 +5553,15 @@ function requireHomeDir(env, platform = process.platform) {
   if (home !== null) return home;
   throw new CtxError("NO_HOME", { name: platform === "win32" ? "USERPROFILE" : "HOME" });
 }
+var HOME_MARK = "~";
 function dataRootOf(env, home) {
   const dir = env[DATA_DIR_ENV];
-  return dir !== void 0 && dir !== "" ? resolve2(dir) : join(home, DATA_ROOT.slice(1));
+  if (dir === void 0 || dir === "") return join(home, DATA_ROOT.slice(1));
+  if (isAbsolute(dir)) return resolve2(dir);
+  const base = home !== "" ? home : homeDirOf(env);
+  if (base === null) return resolve2(dir);
+  const rest = dir === HOME_MARK ? "" : dir.startsWith(HOME_MARK + "/") || dir.startsWith(HOME_MARK + "\\") ? dir.slice(HOME_MARK.length + 1) : dir;
+  return resolve2(base, rest);
 }
 function resolveConfigDir(env) {
   const set = env[DATA_DIR_ENV];
@@ -5486,7 +5602,12 @@ var WRAPPERS = Object.freeze({
   command: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: "vV", subcommands: [] },
   xargs: { valueShorts: "aEdILnPs", valueLongs: ["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
   // #1388: rtk (rtk-ai/rtk) runs the inner command as-is under `proxy` / `bypass`; its other subcommands are rtk's own.
-  rtk: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: ["proxy", "bypass"] }
+  rtk: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: ["proxy", "bypass"] },
+  // D-SEC-WRAP-1: the other wrappers the Claude Code permission rules strip.
+  nohup: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  stdbuf: { valueShorts: "ioe", valueLongs: ["--input", "--output", "--error"], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  builtin: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] },
+  noglob: { valueShorts: NONE, valueLongs: [], assignments: false, duration: false, refuseShorts: NONE, subcommands: [] }
 });
 var SHELLS = ["bash", "sh", "zsh"];
 var SCRIPT_FLAG = "c";
@@ -5570,6 +5691,7 @@ function expand(c, outer, depth, out) {
   let argv0 = c.argv0;
   let args = c.args;
   let toFile = c.redirectsToFile;
+  let levels;
   for (; ; ) {
     const name = argv0.toLowerCase();
     if (SHELLS.includes(name)) {
@@ -5587,12 +5709,15 @@ function expand(c, outer, depth, out) {
     const w = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : void 0;
     const rest = w === void 0 ? null : peel(w, args);
     if (rest === null) break;
+    (levels ??= []).push([argv0, ...args].join(" "));
     by.push(name);
     argv0 = baseName(rest[0]);
     args = rest.slice(1);
     toFile = toFile || writesFile(argv0, args);
   }
-  out.push({ ...c, argv0, args, redirectsToFile: toFile, wrappedBy: by });
+  const cmd = { ...c, argv0, args, redirectsToFile: toFile, wrappedBy: by };
+  if (levels !== void 0) cmd.wrapperLevels = levels;
+  out.push(cmd);
   if (depth >= MAX_NEST_DEPTH) return;
   for (const s of substitutions(c.raw)) {
     const r = parseShell(s.body);
@@ -5607,7 +5732,7 @@ function unwrap(commands) {
 }
 
 // src/core/policy/user-deny.ts
-import { isAbsolute, join as join3, relative, sep } from "node:path";
+import { isAbsolute as isAbsolute2, join as join3, relative, sep } from "node:path";
 var { readFileSync: readFileSync3 } = process.getBuiltinModule("node:fs");
 var BASH_TOOL = "Bash";
 var READ_TOOL = "Read";
@@ -5618,12 +5743,12 @@ var PROJECT_ANCHOR = "./";
 var PARENT = "..";
 var WHITESPACE = " 	\n\r";
 var BASH_SUBJECT = Object.freeze({ tool: BASH_TOOL });
-function tokenize(glob, path3) {
+function tokenize(glob, path4) {
   const toks = [];
   let i = 0;
   while (i < glob.length) {
     const c = glob[i];
-    if (c === "*" && path3 && glob[i + 1] === "*") {
+    if (c === "*" && path4 && glob[i + 1] === "*") {
       const dir = glob[i + "**".length] === "/";
       toks.push({ t: dir ? "globstarDir" : "globstar" });
       i += dir ? "**/".length : "**".length;
@@ -5637,7 +5762,7 @@ function tokenize(glob, path3) {
   }
   return toks;
 }
-function matchStarts(toks, text, path3, ends) {
+function matchStarts(toks, text, path4, ends) {
   const n = text.length;
   let next = ends;
   let cur = new Uint8Array(n + 1);
@@ -5653,10 +5778,10 @@ function matchStarts(toks, text, path3, ends) {
           cur[j] = has2 && ch === tok.c ? next[j + 1] : 0;
           break;
         case "any1":
-          cur[j] = has2 && !(path3 && ch === "/") ? next[j + 1] : 0;
+          cur[j] = has2 && !(path4 && ch === "/") ? next[j + 1] : 0;
           break;
         case "star":
-          cur[j] = next[j] || (has2 && !(path3 && ch === "/") ? cur[j + 1] : 0);
+          cur[j] = next[j] || (has2 && !(path4 && ch === "/") ? cur[j + 1] : 0);
           break;
         case "globstar":
           cur[j] = next[j] || (has2 ? cur[j + 1] : 0);
@@ -5673,13 +5798,13 @@ function matchStarts(toks, text, path3, ends) {
   }
   return next;
 }
-function globMatch(glob, text, path3) {
-  const toks = tokenize(glob, path3);
+function globMatch(glob, text, path4) {
+  const toks = tokenize(glob, path4);
   const first = toks[0];
   if (first !== void 0 && first.t === "lit" && text[0] !== first.c) return false;
   const ends = new Uint8Array(text.length + 1);
   ends[text.length] = 1;
-  return matchStarts(toks, text, path3, ends)[0] === 1;
+  return matchStarts(toks, text, path4, ends)[0] === 1;
 }
 function parsePattern(pattern) {
   const open = pattern.indexOf("(");
@@ -5738,6 +5863,43 @@ function codeEnds(text, prefix) {
   return ends;
 }
 function codeTextHit(text, patterns) {
+  const hit = codeTextHitIn(text, patterns);
+  if (hit !== null) return hit;
+  const spaced = patterns.filter((pattern) => {
+    const p = parsePattern(pattern);
+    if (p === null || p.tool !== BASH_TOOL) return false;
+    const space = p.glob.indexOf(" ");
+    return space > 0 && text.includes(p.glob.slice(0, space));
+  });
+  if (spaced.length === 0) return null;
+  const joined = argvJoined(text);
+  return joined === text ? null : codeTextHitIn(joined, spaced);
+}
+var QUOTES = "\"'`";
+var ARGV_SEP = ",";
+var LIST_OPEN = "[";
+var CODE_SPACE = " 	\n\r";
+function argvJoined(text) {
+  let out = "";
+  let from = 0;
+  for (let c = text.indexOf(ARGV_SEP); c !== -1; c = text.indexOf(ARGV_SEP, c + 1)) {
+    let q = c - 1;
+    while (q >= from && CODE_SPACE.includes(text[q])) q--;
+    if (q < from || !QUOTES.includes(text[q])) continue;
+    let k = c + 1;
+    while (k < text.length && CODE_SPACE.includes(text[k])) k++;
+    if (text[k] === LIST_OPEN) {
+      k++;
+      while (k < text.length && CODE_SPACE.includes(text[k])) k++;
+    }
+    if (k >= text.length || !QUOTES.includes(text[k])) continue;
+    out += text.slice(from, q) + " ";
+    from = k + 1;
+    c = k;
+  }
+  return from === 0 ? text : out + text.slice(from);
+}
+function codeTextHitIn(text, patterns) {
   let prefixEnds = null;
   let exactEnds = null;
   for (const pattern of patterns) {
@@ -5757,13 +5919,29 @@ var DRIVE_PREFIX = /^[A-Za-z]:(?=\/)/;
 function toSlash(p) {
   return sep === "/" ? p : p.split(sep).join("/");
 }
-function matchPath(glob, absPath, projectDir) {
-  if (glob.startsWith(PROJECT_ANCHOR)) {
-    if (projectDir === void 0) return false;
-    const rel = relative(projectDir, absPath);
-    if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || isAbsolute(rel)) return false;
-    return globMatch(glob.slice(PROJECT_ANCHOR.length), toSlash(rel), true);
+var DIR_ALL = "/**";
+var ANY_DIR = "**/";
+function relativeRuleHit(glob, absPath, projectDir) {
+  if (projectDir === void 0) return false;
+  const rel = relative(projectDir, absPath);
+  if (rel === "" || rel === PARENT || rel.startsWith(PARENT + sep) || isAbsolute2(rel)) return false;
+  const anchored = glob.startsWith(PROJECT_ANCHOR);
+  let g = anchored ? glob.slice(PROJECT_ANCHOR.length) : glob;
+  while (g.endsWith("/")) g = g.slice(0, g.length - 1);
+  if (g === "") return false;
+  const slash = g.indexOf("/");
+  const floating = !anchored && (slash === -1 || g.endsWith(DIR_ALL) && slash === g.length - DIR_ALL.length);
+  const full = floating && !g.startsWith(ANY_DIR) ? ANY_DIR + g : g;
+  let cand = toSlash(rel);
+  for (; ; ) {
+    if (globMatch(full, cand, true)) return true;
+    const up = cand.lastIndexOf("/");
+    if (up <= 0) return false;
+    cand = cand.slice(0, up);
   }
+}
+function matchPath(glob, absPath, projectDir) {
+  if (glob.startsWith(PROJECT_ANCHOR)) return relativeRuleHit(glob, absPath, projectDir);
   const target = toSlash(absPath);
   if (glob.startsWith(ABS_ANCHOR)) {
     const g = toSlash(glob.slice(ABS_ANCHOR.length - "/".length));
@@ -5773,7 +5951,7 @@ function matchPath(glob, absPath, projectDir) {
     const home = homeDirOf(process.env);
     return home !== null && globMatch(toSlash(home) + glob.slice(HOME_ANCHOR.length - "/".length), target, true);
   }
-  return globMatch(toSlash(glob), target, true);
+  return globMatch(toSlash(glob), target, true) || !glob.startsWith("/") && relativeRuleHit(glob, absPath, projectDir);
 }
 function matchesAnyDenyPattern(text, patterns, subject = BASH_SUBJECT) {
   for (const pattern of patterns) {
@@ -5787,7 +5965,7 @@ function matchesAnyDenyPattern(text, patterns, subject = BASH_SUBJECT) {
 
 // src/prompt/_generated.ts
 var TOOL_DESCRIPTIONS = Object.freeze({
-  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code in a sandboxed subprocess in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
+  ctx_execute: 'Example: `ctx_execute({language:"shell",code:"git log --oneline -5"})`. Required: language, code.\nWrite code that prints only the answer, not the raw data. Runs code on the host as the user, in the project directory (shell, powershell, javascript, typescript, python, or another runtime on PATH); only what the code prints comes back. For a large file, set `file` to its local path: the code gets it in the CTX_FILE environment variable. Set `intent` when output may be large: the matching sections come back and the full output is indexed for ctx_search. `timeoutMs` defaults to and caps at 600000; then the whole process tree is killed.',
   ctx_batch: 'Example: `ctx_batch({commands:["git log --oneline -5"],queries:["recent changes"]})`. Required: commands, queries.\nRuns several shell commands, then answers several search queries over their combined output, in one call. Use it to collect facts from more than one command at once, for example test results plus recent commits, when you need specific answers rather than the full text. Returns the matching sections and a one-line footer.',
   ctx_index: 'Example: `ctx_index({path:"docs/api.md"})`. Required: one of path, content, url.\nStores content so it can be searched later: a local file or folder (nested .gitignore files are respected), raw text, or a URL, which is fetched and converted to Markdown. Use it for documentation or large files you will query more than once, then use ctx_search instead of reading the content again. Returns the source label and how many chunks were stored.',
   ctx_search: 'Example: `ctx_search({queries:["auth middleware"]})`. Required: queries.\nSearches content stored with ctx_index and earlier sandbox output in this project. Memory files such as AGENTS.md are searched too. Pass several queries in one call. By default it searches the current worktree; set `scope` to `project` for all worktrees or `session` for this session only. Results from the current session rank first, then by relevance, ranked with measurably better recall than plain keyword search. Set `sort` to `timeline` for oldest-first order across this session, prior sessions and memory, paged with `after`; `offset` is for relevance order only. Set `source` to `decision` to search only rows where the user answered a question. Every hit names its source. Set `source` with queries `[""]` to read that source whole, in order, a full page per call; `More:` gives the next `offset`. When nothing matches, the reply states the scope and how many sources are indexed.',
@@ -5797,24 +5975,24 @@ var TOOL_DESCRIPTIONS = Object.freeze({
   ctx_upgrade: "Example: `ctx_upgrade({})`. Required: none.\nUpdates context-mode to the latest release for this agent and rewrites only context-mode's own entries in the host config. User entries and user settings such as hook timeouts are kept, and old entries are erased. Returns a table of what changed and whether a restart is needed. Use it only when the user asks to update context-mode.",
   ctx_purge: 'Example: `ctx_purge({source:"old-docs"})`. Required: one of session, source, project.\nDeletes stored data: one session, one indexed source, or everything stored for this project. This cannot be undone. Use it only when the user asks to forget or reset data.'
 });
-var READ_DENY_TEMPLATE = 'context-mode: {size}-byte file, over the one-read limit. Run ctx_execute(language, code, file="{path}") and print only the answer.';
+var READ_DENY_TEMPLATE = 'context-mode: {size} B file, over the one-read limit. Call ctx_execute({language:"shell",code:"cat \\"$CTX_FILE\\"",file:"{path}"})';
 var READ_DENY_RANGE_TEMPLATE = `context-mode: {size}-byte file, over the one-read limit. Read "{path}" in parts with offset and limit, or sed -n '1,200p'.`;
 
 // src/core/policy/read-deny.ts
 var SIZE = "{size}";
 var PATH = "{path}";
-function READ_DENY_MESSAGE(path3, size, prefix = "") {
-  return prefixToolNames(READ_DENY_TEMPLATE, prefix).split(SIZE).join(String(size)).split(PATH).join(path3);
+function READ_DENY_MESSAGE(path4, size, prefix = "") {
+  return prefixToolNames(READ_DENY_TEMPLATE, prefix).split(SIZE).join(String(size)).split(PATH).join(JSON.stringify(path4).slice(1, -1));
 }
-function READ_DENY_RANGE_MESSAGE(path3, size) {
-  return READ_DENY_RANGE_TEMPLATE.split(SIZE).join(String(size)).split(PATH).join(path3);
+function READ_DENY_RANGE_MESSAGE(path4, size) {
+  return READ_DENY_RANGE_TEMPLATE.split(SIZE).join(String(size)).split(PATH).join(path4);
 }
 
 // src/core/policy/own-file.ts
-import { extname, join as join5, resolve as resolve4 } from "node:path";
+import { extname, join as join5, resolve as resolve4, sep as sep3 } from "node:path";
 
 // src/core/project/contain.ts
-import { dirname as dirname2, isAbsolute as isAbsolute2, join as join4, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
+import { dirname as dirname2, isAbsolute as isAbsolute3, join as join4, relative as relative2, resolve as resolve3, sep as sep2 } from "node:path";
 var { lstatSync, realpathSync: realpathSync2 } = process.getBuiltinModule("node:fs");
 function real(p) {
   try {
@@ -5847,8 +6025,8 @@ function isInsideAny(roots, p) {
   });
 }
 function hasParentStep(cwd, p) {
-  const parts = isAbsolute2(p) ? components(p) : [...components(cwd), ...components(p)];
-  return parts.includes("..");
+  const parts2 = isAbsolute3(p) ? components(p) : [...components(cwd), ...components(p)];
+  return parts2.includes("..");
 }
 var rootParts = /* @__PURE__ */ new Map();
 function lexicalRoot(root) {
@@ -5863,7 +6041,7 @@ function isLexicallyInsideAny(roots, p) {
   if (roots.length === 0) return false;
   const raw = components(p);
   if (raw.includes("..")) return false;
-  const qc = sep2 === "/" && isAbsolute2(p) ? raw.filter((c) => c !== ".") : components(resolve3(p));
+  const qc = sep2 === "/" && isAbsolute3(p) ? raw.filter((c) => c !== ".") : components(resolve3(p));
   return roots.some((root) => {
     const rc = lexicalRoot(root);
     return qc.length >= rc.length && rc.every((c, i) => c === qc[i]);
@@ -5887,6 +6065,8 @@ function commonRoot(paths) {
 }
 
 // src/core/policy/own-file.ts
+var { readdirSync: readdirSync3, realpathSync: realpathSync3 } = process.getBuiltinModule("node:fs");
+var SKILLS_DIR_NAME = "skills";
 function ownDirsOf(agent, env) {
   const home = homeDirOf(env);
   if (home === null) return [];
@@ -5898,7 +6078,39 @@ function isOwnFile(agent, cwd, p, env = process.env) {
   if (extname(p).toLowerCase() !== AGENT_FILE_EXT) return false;
   const dirs = ownDirsOf(agent, env);
   const abs = resolve4(cwd, p);
-  return !hasParentStep(cwd, p) && isLexicallyInsideAny(dirs, abs) || isInsideAny(dirs, abs);
+  return !hasParentStep(cwd, p) && isLexicallyInsideAny(dirs, abs) || isInsideAny(dirs, abs) || inLinkedSkill(dirs, abs);
+}
+function inLinkedSkill(dirs, abs) {
+  const q = realOf(abs);
+  if (q === void 0) return false;
+  const qc = parts(q);
+  const holds = (root) => {
+    if (root === void 0) return false;
+    const rc = parts(root);
+    return qc.length >= rc.length && rc.every((c, i) => c === qc[i]);
+  };
+  const skillDirs = dirs.map((d, i) => i === dirs.length - 1 ? d : join5(d, SKILLS_DIR_NAME));
+  for (const dir of skillDirs) {
+    let entries;
+    try {
+      entries = readdirSync3(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    if (holds(realOf(dir))) return true;
+    for (const e of entries) if (e.isSymbolicLink() && holds(realOf(join5(dir, e.name)))) return true;
+  }
+  return false;
+}
+function parts(p) {
+  return p.split(sep3).filter((c) => c !== "");
+}
+function realOf(p) {
+  try {
+    return realpathSync3.native(p);
+  } catch {
+    return void 0;
+  }
 }
 
 // src/core/policy/read-media.ts
@@ -5935,6 +6147,7 @@ var READ = "Read";
 var WEBFETCH = "WebFetch";
 var CTX_EXECUTE = "ctx_execute";
 var CTX_BATCH = "ctx_batch";
+var CTX_INDEX = "ctx_index";
 var SHELL_LANGUAGE = "shell";
 var FLAG_ON = "1";
 var OPT3 = "-";
@@ -5978,7 +6191,7 @@ function decide(ev, row, userDeny, root = ev.cwd, userAsk = []) {
   } else rules = userDeny;
   const hit = userDenyHit(canonical, input, ev.cwd, rules);
   if (hit !== null) return deny(USER_DENY_REASON_PREFIX + hit);
-  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH) {
+  if (canonical === CTX_EXECUTE || canonical === CTX_BATCH || canonical === CTX_INDEX) {
     const askHit = userDenyHit(canonical, input, ev.cwd, userAsk);
     if (askHit !== null) return { kind: "ask", reason: USER_ASK_REASON_PREFIX + askHit };
   }
@@ -6027,6 +6240,10 @@ function userDenyHit(canonical, input, cwd, rules) {
     if (code === void 0) return null;
     return isShellLanguage(input.language) ? shellHit(code, rules) : codeTextHit(code, rules);
   }
+  if (canonical === CTX_INDEX) {
+    const path4 = str(input.path);
+    return path4 === void 0 || path4 === "" ? null : readRule(path4);
+  }
   if (canonical === CTX_BATCH && Array.isArray(input.commands)) {
     for (const c of input.commands) {
       const h = typeof c === "string" ? shellHit(c, rules) : null;
@@ -6069,7 +6286,13 @@ function inlineCodeHit(c, rules) {
 }
 function segmentHit(c, rules) {
   if (rules.length === 0) return null;
-  return matchesAnyDenyPattern([c.argv0, ...c.args].join(" "), rules) ?? matchesAnyDenyPattern(c.raw, rules);
+  const hit = matchesAnyDenyPattern([c.argv0, ...c.args].join(" "), rules) ?? matchesAnyDenyPattern(c.raw, rules);
+  if (hit !== null || c.wrapperLevels === void 0) return hit;
+  for (const level of c.wrapperLevels) {
+    const h = matchesAnyDenyPattern(level, rules);
+    if (h !== null) return h;
+  }
+  return null;
 }
 function couldMatchRule(text, rules) {
   if (rules.length === 0) return null;
@@ -6215,12 +6438,14 @@ function psShellDump(ev, cmd, row, root) {
   return null;
 }
 var allDigits2 = (s) => s !== "" && [...s].every((ch) => ch >= "0" && ch <= "9");
-function countFlag(a) {
-  if (has(DUMP_COUNT_FLAGS, a)) return 1;
+function countFlag(a, next) {
+  const bounds = (flag, n) => !has(DUMP_BYTE_FLAGS, flag) || n !== void 0 && allDigits2(n) && Number(n) <= OUTPUT_CAP;
+  if (has(DUMP_COUNT_FLAGS, a)) return { skip: 1, bounded: bounds(a, next) };
   for (const f of DUMP_COUNT_FLAGS) {
-    if (f.startsWith(LONG_OPT3) ? a.startsWith(f + OPT_VALUE2) : a.startsWith(f)) return 0;
+    const at2 = f.startsWith(LONG_OPT3) ? f + OPT_VALUE2 : f;
+    if (a.startsWith(at2)) return { skip: 0, bounded: bounds(f, a.slice(at2.length)) };
   }
-  return a.startsWith(OPT3) && allDigits2(a.slice(OPT3.length)) ? 0 : -1;
+  return a.startsWith(OPT3) && allDigits2(a.slice(OPT3.length)) ? { skip: 0, bounded: true } : null;
 }
 function sedScript(script) {
   if (script === SED_PRINT) return "all";
@@ -6238,10 +6463,10 @@ function dumpTarget(name, args) {
   for (let k = 0; k < args.length; k++) {
     const a = args[k];
     if (has(DUMP_COUNT_COMMANDS, name)) {
-      const skip = countFlag(a);
-      if (skip >= 0) {
-        bounded = true;
-        k += skip;
+      const count = countFlag(a, args[k + 1]);
+      if (count !== null) {
+        bounded = count.bounded;
+        k += count.skip;
         continue;
       }
     }
@@ -6271,7 +6496,7 @@ function dumpTarget(name, args) {
 }
 
 // src/core/project/resolve.ts
-import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute3, join as join6, resolve as resolve6 } from "node:path";
+import { basename as basename2, dirname as dirname3, isAbsolute as isAbsolute4, join as join6, resolve as resolve6 } from "node:path";
 
 // src/core/project/sha256.ts
 var K = new Uint32Array([
@@ -6386,7 +6611,7 @@ function sha256Hex(text) {
 }
 
 // src/core/project/resolve.ts
-var { existsSync: existsSync3, readFileSync: readFileSync4, realpathSync: realpathSync3, statSync: statSync3 } = process.getBuiltinModule("node:fs");
+var { existsSync: existsSync3, readFileSync: readFileSync4, realpathSync: realpathSync4, statSync: statSync3 } = process.getBuiltinModule("node:fs");
 function sourceOf(agent) {
   switch (agent) {
     case "claude-code":
@@ -6432,7 +6657,7 @@ function gitDirs(dir) {
     const gitDir = gitDirAt(join6(cur, GIT_DIR_NAME));
     if (gitDir !== null) {
       const common = firstLine(join6(gitDir, GIT_COMMONDIR_FILE));
-      return { commonDir: realpathSync3.native(common === null ? gitDir : resolve6(gitDir, common)), worktree: cur, start };
+      return { commonDir: realpathSync4.native(common === null ? gitDir : resolve6(gitDir, common)), worktree: cur, start };
     }
     const up = dirname3(cur);
     if (up === cur) return { commonDir: null, start };
@@ -6440,10 +6665,10 @@ function gitDirs(dir) {
   }
 }
 function nearestRealDir(dir) {
-  const walk2 = isAbsolute3(dir);
+  const walk2 = isAbsolute4(dir);
   for (let d = walk2 ? resolve6(dir) : dir; ; ) {
     try {
-      return realpathSync3.native(d);
+      return realpathSync4.native(d);
     } catch {
       const up = dirname3(d);
       if (!walk2 || up === d) throw new CtxError("NO_GIT_DIR", { path: dir });
@@ -6478,8 +6703,8 @@ function firstLine(file) {
   return line === "" ? null : line;
 }
 function git(dir, args) {
-  const { spawnSync } = process.getBuiltinModule("node:child_process");
-  const r = spawnSync("git", args, { cwd: dir, shell: false, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const { spawnSync: spawnSync2 } = process.getBuiltinModule("node:child_process");
+  const r = spawnSync2("git", args, { cwd: dir, shell: false, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   if (r.error !== void 0 || r.status !== 0) throw new CtxError("NO_GIT_DIR", { path: dir });
   return r.stdout.split("\n").filter((l) => l !== "");
 }
@@ -6566,7 +6791,31 @@ function buildChildEnv(parent, extra) {
 
 // src/core/sandbox/runtimes.ts
 import { accessSync, constants as fsConstants, statSync as statSync4 } from "node:fs";
+import path2 from "node:path";
+
+// src/core/sandbox/app-alias.ts
+import { spawnSync } from "node:child_process";
+import { lstatSync as lstatSync2 } from "node:fs";
 import path from "node:path";
+var checked = /* @__PURE__ */ new Map();
+function runsAsAlias(full, env) {
+  if (path.basename(path.dirname(full)).toLowerCase() !== WIN_APP_ALIAS_DIR) return false;
+  let st;
+  try {
+    st = lstatSync2(full, { throwIfNoEntry: false });
+  } catch {
+    return false;
+  }
+  if (st === void 0) return false;
+  const key = process.platform === "win32" ? full.toLowerCase() : full;
+  const stamp = `${st.mtimeMs}:${st.size}`;
+  const seen = checked.get(key);
+  if (seen !== void 0 && seen.stamp === stamp) return seen.runs;
+  const r = spawnSync(full, ["--version"], { env, shell: false, stdio: "ignore", timeout: APP_ALIAS_PROBE_TIMEOUT_MS, windowsHide: true });
+  const runs = r.error === void 0 && r.status === 0;
+  checked.set(key, { stamp, runs });
+  return runs;
+}
 
 // src/core/sandbox/path-entries.ts
 function pathEntries(value, platform = process.platform, delimiter = platform === "win32" ? ";" : ":") {
@@ -6604,7 +6853,7 @@ function candidates(lang) {
   }
 }
 function fileNames(name, pathExt) {
-  if (!isWin() || path.extname(name) !== "") return [name];
+  if (!isWin() || path2.extname(name) !== "") return [name];
   return [...pathExt.map((ext) => name + ext), name];
 }
 function probe(full) {
@@ -6616,7 +6865,7 @@ function probe(full) {
   }
   if (st === void 0 || !st.isFile()) return "absent";
   if (isWin()) {
-    const ext = path.extname(full).toLowerCase();
+    const ext = path2.extname(full).toLowerCase();
     return ext === "" || WIN_STARTABLE_EXT.includes(ext) ? "runnable" : "absent";
   }
   try {
@@ -6635,29 +6884,30 @@ function findRuntime(lang, env = process.env) {
 function lookupRuntime(lang, env = process.env) {
   const unreadable = [];
   if (isWin() && WIN_SHELL_LANGS.includes(lang)) return { found: findGitBash(env), unreadable };
-  const dirs = pathEntries(envValue(env, "PATH") ?? "", process.platform, path.delimiter);
+  const dirs = pathEntries(envValue(env, "PATH") ?? "", process.platform, path2.delimiter);
   const pathExt = isWin() ? (envValue(env, "PATHEXT") ?? PATHEXT_DEFAULT).split(PATHEXT_SEPARATOR).filter((e) => e !== "") : [];
   const names = candidates(lang);
   let shim = null;
   for (const dir of dirs) {
     for (const name of names) {
       for (const file of fileNames(name, pathExt)) {
-        const full = path.join(dir, file);
+        const full = path2.join(dir, file);
         const state = probe(full);
         if (state === "unreadable") unreadable.push(full);
         if (state !== "runnable") continue;
-        if (!isWin() || path.extname(full) !== "") return { found: full, unreadable };
+        if (!isWin() || path2.extname(full) !== "") return { found: full, unreadable };
         if (shim === null) shim = full;
       }
     }
   }
-  return { found: shim, unreadable };
+  if (shim !== null) return { found: shim, unreadable };
+  return { found: unreadable.find((full) => runsAsAlias(full, env)) ?? null, unreadable };
 }
 function findGitBash(env) {
   const git2 = findRuntime(GIT_BIN, env);
   if (git2 === null) return null;
   for (const rel of GIT_BASH_RELATIVE) {
-    const full = path.resolve(path.dirname(git2), ...rel);
+    const full = path2.resolve(path2.dirname(git2), ...rel);
     if (isRunnable(full)) return full;
   }
   return null;
@@ -6671,7 +6921,7 @@ function noRuntimeError(lang) {
 
 // src/core/sandbox/spawn.ts
 import { spawn as spawn2 } from "node:child_process";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // src/core/sandbox/kill.ts
 import { spawn } from "node:child_process";
@@ -6699,7 +6949,7 @@ function killTree(pid) {
 // src/core/sandbox/spawn.ts
 var NOT_STARTED = Object.freeze({ stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: null, killed: null });
 function startArgv(argv) {
-  if (process.platform !== "win32" || path2.extname(argv[0]) !== "") return argv;
+  if (process.platform !== "win32" || path3.extname(argv[0]) !== "") return argv;
   const sh = findRuntime("shell");
   return sh === null ? null : [sh, ...argv];
 }
@@ -6713,7 +6963,10 @@ function runProcess(argv, o) {
       child = spawn2(start[0], start.slice(1), {
         cwd: o.cwd,
         env: o.env,
-        stdio: ["pipe", "pipe", "pipe"],
+        // D-1577-STDIN-NULL-1 (#1577): with no input the child's stdin is the null device, as in a terminal with
+        // `< /dev/null`. An ended pipe is a socket on Unix (libuv socketpair), and a tool that reads a readable stdin
+        // when given no path (rg searches stdin, not ./, when stdin is a file, FIFO or socket) found nothing.
+        stdio: [o.stdin === void 0 ? "ignore" : "pipe", "pipe", "pipe"],
         shell: false,
         // Step 1: POSIX group leader so killTree's -pid reaches grandchildren.
         detached: !isWin2,
@@ -6747,7 +7000,7 @@ function runProcess(argv, o) {
       killedBy = "timeout";
       kill();
     }, o.timeoutMs);
-    const settle = (exitCode) => {
+    const settle = (exitCode, exitSignal = null) => {
       if (settled2) return;
       settled2 = true;
       clearTimeout(timer);
@@ -6760,7 +7013,8 @@ function runProcess(argv, o) {
         stderr: Buffer.concat(stderrChunks),
         exitCode,
         killed: killedBy,
-        ...held ? { held: true } : {}
+        ...held ? { held: true } : {},
+        ...exitCode === null && exitSignal !== null && killedBy === null ? { exitSignal } : {}
       });
     };
     const finishHeld = (force = false) => {
@@ -6772,7 +7026,7 @@ function runProcess(argv, o) {
         child.stdout.destroy();
         child.stderr.destroy();
         if (child.pid !== void 0) killTree(child.pid);
-        settle(child.exitCode);
+        settle(child.exitCode, child.signalCode);
       });
     };
     let chunkCount = 0;
@@ -6790,7 +7044,7 @@ function runProcess(argv, o) {
       stderrChunks.push(chunk);
       bump();
     });
-    child.on("close", (code) => settle(code));
+    child.on("close", (code, sig) => settle(code, sig));
     child.on("exit", () => {
       if (settled2) return;
       exited = true;
@@ -6798,10 +7052,12 @@ function runProcess(argv, o) {
       drainTimer = setTimeout(() => finishHeld(true), PIPE_DRAIN_MAX_MS);
     });
     child.on("error", () => settle(null));
-    child.stdin.on("error", () => {
-    });
-    if (o.stdin !== void 0) child.stdin.write(o.stdin);
-    child.stdin.end();
+    if (child.stdin !== null) {
+      child.stdin.on("error", () => {
+      });
+      if (o.stdin !== void 0) child.stdin.write(o.stdin);
+      child.stdin.end();
+    }
     if (o.signal.aborted) onAbort();
     else o.signal.addEventListener("abort", onAbort, { once: true });
   });
@@ -7074,14 +7330,28 @@ function cutPoint(src, start, end, scratch) {
   const r = encoder.encodeInto(src.slice(start, limit), scratch);
   return { end: start + r.read, written: r.written };
 }
+var ASCII_END = 128;
+var TOKEN_SIDE_MAX = 128;
+function wordChar(code) {
+  if (code >= ASCII_END) return true;
+  return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
+}
+function tokenAcross(src, at2, lo, hi) {
+  if (at2 <= lo || at2 >= hi || !wordChar(src.charCodeAt(at2 - 1)) || !wordChar(src.charCodeAt(at2))) return void 0;
+  let a = at2;
+  while (a > lo && at2 - a < TOKEN_SIDE_MAX && wordChar(src.charCodeAt(a - 1))) a -= 1;
+  let b = at2;
+  while (b < hi && b - at2 < TOKEN_SIDE_MAX && wordChar(src.charCodeAt(b))) b += 1;
+  return src.slice(a, b);
+}
 function merge(src, blocks, join8, cap, lineCut) {
   const out = [];
   const scratch = new Uint8Array(cap);
   let wide;
   let cur;
   let curBytes = 0;
-  const emit = (start, end, bytes3) => {
-    out.push({ ord: out.length, text: src.slice(start, end), bytes: bytes3 });
+  const emit = (start, end, bytes3, title) => {
+    out.push(title === void 0 ? { ord: out.length, text: src.slice(start, end), bytes: bytes3 } : { ord: out.length, text: src.slice(start, end), bytes: bytes3, title });
   };
   for (const b of blocks) {
     if (cur !== void 0 && !join8) {
@@ -7122,12 +7392,12 @@ function merge(src, blocks, join8, cap, lineCut) {
         }
         wide ??= new Uint8Array(MAX_CHUNK_BYTES);
         const big = cutPoint(src, start, lineEnd, wide);
-        emit(start, big.end, big.written);
+        emit(start, big.end, big.written, tokenAcross(src, big.end, start, lineEnd));
         start = big.end;
         bytes3 -= big.written;
         continue;
       }
-      emit(start, cut.end, cut.written);
+      emit(start, cut.end, cut.written, tokenAcross(src, cut.end, start, b.end));
       start = cut.end;
       bytes3 -= cut.written;
     }

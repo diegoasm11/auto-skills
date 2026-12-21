@@ -265,7 +265,7 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
     assert.deepStrictEqual(normalize({ errorModuleNotFound }), loadGolden("adapter-bundle-static-imports"));
   });
 
-  // GP9/windows-ci-no-hang (#995) is proven by .github/workflows/ci.yml timeout-minutes: 30 (D-M7-CI-2, D-CI-TIMEOUT-30-1)
+  // GP9/windows-ci-no-hang (#995) is proven by .github/workflows/ci.yml timeout-minutes: 45 (D-M7-CI-2, D-CI-TIMEOUT-30-1, D-CI-TIMEOUT-45-1)
   // (checked by e2e/checks/ci-config.mjs), not by a case here.
   void RUN_BUNDLE;
 
@@ -430,13 +430,13 @@ import { vscodeMcpFile } from "../harness/vscode-user-dir.mjs";
     }
   });
 
-  test("[M6] GP1/install-docs-per-host: README has one install block per host and links the contextmode.ai guide; the guide index lists each host once (D-GP1-README-SITE-1)", () => {
-    // Owner 2026-11-02 (D-README-LINKS-2): README guide links go to contextmode.ai, not to repo pages, and stay few.
+  test("[M6] GP1/install-docs-per-host: README has one install block per host and links the in-repo install guide and its Uninstall steps; the guide index lists each host once (D-GP1-README-SITE-1, D-INSTALL-GUARD-1)", () => {
+    // Owner 2026-11-02 (D-README-LINKS-2): README guide links stay few. D-INSTALL-GUARD-1 (owner 2026-12-18): the install
+    // guide and its #uninstall anchor stay in the repo, so an agent that reads the README keeps reading the repo.
     const readme = read("README.md");
     assert.ok(h2(readme).includes("Install"), "README keeps the exact '## Install' heading (npm deprecate link)");
-    assert.ok(!readme.includes("](docs/install/"), "README links a repo install page; the guide lives on contextmode.ai");
-    const site = "](https://contextmode.ai/docs/engine/install?utm_source=github&utm_medium=readme&utm_content=install)";
-    assert.equal(readme.split(site).length - 1, 1, "README links the contextmode.ai install guide once, with UTM");
+    const repoInstall = readme.split("](docs/install/").slice(1).map((rest) => rest.slice(0, rest.indexOf(")")));
+    assert.deepEqual(repoInstall, ["README.md", "README.md#uninstall"], "README links the in-repo install guide once and its Uninstall steps once, and no other repo install page");
     const index = read("docs/install/README.md");
     // D-README-DWELL-1: every block starts closed; inside, # update, # check and # remove lines in a fence.
     for (const line of readme.split("\n")) assert.ok(!(line.startsWith("<details") && / open[ >]/.test(line)), `README details block starts open: ${line.slice(0, 80)}`);

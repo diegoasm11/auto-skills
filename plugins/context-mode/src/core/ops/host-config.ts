@@ -20,6 +20,9 @@ import { hostLayout, hostText, withLayout } from "./host-text.ts";
 import type { HostLayout } from "./host-text.ts";
 import type { AdapterRow, AgentId, HostConfigEdit, HostConfigFormat, HostConfigResult } from "../contracts/types.ts";
 
+/** #1615 D-1615-GATE-FIX-1: a host setting that stops our hooks. detail is the row's one line; fix is the user's edit (or
+ *  the host's own command), never setup: doctor and setup only read that setting, so setup cannot change it. */
+export interface HostGate { detail: string; fix: string; }
 export interface HostConfigText { agent: AgentId; text: string; format: HostConfigFormat; path: string; layout?: HostLayout; }
 type KeyPath = readonly string[];
 
@@ -239,6 +242,17 @@ export function tomlHeaderText(path: readonly string[]): string {
 
 // ------------------------------------------------------------------------------------------ parse API
 
+/** #1527 (D-1527-PARSE-QUOTE-1): V8's JSON SyntaxError can quote about 20 characters of the file (`Unexpected token 'Q',
+ *  ..."API_KEY": QzWv"... is not valid JSON`), and a config file holds secrets. The reason keeps the parser's words
+ *  before the first double quote; the line and column forms and every TOML reason quote no file text. No regex. */
+export function parseReason(e: SyntaxError): string {
+  const at = e.message.indexOf('"');
+  if (at === -1) return e.message;
+  let head = e.message.slice(0, at).trimEnd();
+  if (head.endsWith("...")) head = head.slice(0, -3).trimEnd();
+  return head.endsWith(",") ? head.slice(0, -1) : head;
+}
+
 /** Parse a host config text; any syntax error is CONFIG_PARSE_FAILED (impl/07 §2 Errors). Empty text is {}.
  *  #1468: `vars.detail` holds the parser's line, column and reason for the setup line; the ERROR_TEXT line stays. */
 export function parseHostConfig(agent: AgentId, path: string, text: string, format: HostConfigFormat): unknown {
@@ -246,7 +260,7 @@ export function parseHostConfig(agent: AgentId, path: string, text: string, form
     return format === "toml" ? scanToml(text).value : scanJson(text, format).value;
   } catch (e) {
     const detail = e instanceof ParseError ? `line ${e.lineNumber}, column ${e.column + 1}: ${e.message}`
-      : e instanceof SyntaxError ? e.message : undefined;
+      : e instanceof SyntaxError ? parseReason(e) : undefined;
     throw new CtxError("CONFIG_PARSE_FAILED", detail === undefined ? { agent, path, format } : { agent, path, format, detail });
   }
 }
