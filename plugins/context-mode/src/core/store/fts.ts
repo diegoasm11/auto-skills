@@ -13,7 +13,7 @@ import { withWrite } from "./db.ts";
 import { noteBet } from "./lost-bet.ts";
 import { FTS_TOKENIZE } from "./schema.ts";
 import { buildSnippet, snippetTerms } from "./snippet.ts";
-import { blankTokens, isCjkLetter } from "./words.ts";
+import { blankTokens, isCjkLetter, STOPWORDS } from "./words.ts";
 
 // The DB owns sources.id (AUTOINCREMENT, D-M1-4, D-M2-1).
 const INSERT_SOURCE = `
@@ -343,16 +343,7 @@ function toMatchAny(q: string): string {
   return [...terms].join(" OR ");
 }
 
-// D-SEARCH-2: common English words that carry no search signal (v1 src/store.ts STOPWORDS, general part).
-// A query made only of stopwords keeps all its words.
-const STOPWORDS: ReadonlySet<string> = new Set([
-  "a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "by", "is", "be", "it", "as", "do", "i",
-  "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one", "our", "out", "has", "his",
-  "how", "its", "may", "who", "did", "get", "got", "let", "she", "too", "will", "with", "this", "that",
-  "from", "they", "been", "have", "some", "them", "than", "each", "into", "your", "could", "would",
-  "about", "which", "their", "there", "other", "should", "also", "very", "when", "what", "then", "these",
-  "those", "being", "does", "both", "while", "where", "here", "were", "much", "any", "my", "me", "we",
-]);
+// D-SEARCH-2: STOPWORDS (words.ts) carry no search signal. A query made only of stopwords keeps all its words.
 
 // D-SEARCH-2: the quoted prefix terms of a search query, stopwords dropped (all kept if all are stopwords).
 function searchTerms(q: string): string[] {
@@ -1019,6 +1010,13 @@ export function sourceCardRow(db: DbHandle, id: number): { label: string; bytes:
 }
 
 /** D-CR3-RESUME-1: this session's stored sources, newest first (id, label, bytes). */
+/** D-SEC-SEARCH-RULES-1 (L5): the stored sources a path names (ctx_index path or folder) past `afterId`, in id order, with
+ *  the worktree each label is relative to. */
+export function pathSources(db: DbHandle, afterId = 0): Array<{ id: number; worktree: string; label: string }> {
+  const rows = stmt(db.raw, "SELECT id, worktree, label FROM sources WHERE id > ? AND kind = 'path' ORDER BY id").all(afterId) as Array<{ id: number; worktree: string; label: string }>;
+  return rows.map((r) => ({ id: Number(r.id), worktree: r.worktree, label: r.label }));
+}
+
 export function listSessionSources(db: DbHandle, sessionId: string, limit: number): Array<{ id: number; label: string; bytes: number }> {
   const rows = stmt(db.raw, "SELECT id, label, bytes_total FROM sources WHERE session_id = ? ORDER BY id DESC LIMIT ?").all(sessionId, limit) as Array<{ id: number; label: string; bytes_total: number }>;
   return rows.map((r) => ({ id: Number(r.id), label: r.label, bytes: Number(r.bytes_total) }));
@@ -1114,6 +1112,7 @@ function withRankClock(raw: DatabaseSync): void {
 export interface UnitRankOpts {
   room?: number; // bytes the recall block has left for unit lines; under the shortest unit line, no ranking
   deadline?: number; // performance.now() time; a ranking past it gives no units (never a partial ranking)
+  startBy?: number; // D-1623-RANK-START-1: performance.now() time; a ranking that would start at or after it starts none
 }
 
 /** One ranked query over this session's line units (any-word form); best first, -bm25 as the score. */
@@ -1132,8 +1131,11 @@ export function queryUnits(
   // the whole table, so the scores and the top `limit` are the ones the store-wide query gave.
   if (limit <= 0) return [];
   // D-1504-RECALL-ROOM-1 (#1504): a deadline already past ranks nothing.
-  const { room, deadline } = opts;
+  const { room, deadline, startBy } = opts;
   if (deadline !== undefined && performance.now() >= deadline) return [];
+  // D-1623-RANK-START-1 (#1623): the deadline clock runs in the WHERE clause, so it cannot stop bm25's first step, the
+  // document counts of the query terms over the whole table; a ranking that starts late enough runs past its deadline.
+  if (startBy !== undefined && performance.now() >= startBy) return [];
   const spans = stmt(db.raw,
     "SELECT unit_lo AS lo, unit_hi AS hi, coalesce(length(CAST(label AS BLOB)), 0) AS lb FROM sources WHERE session_id = ? AND id <= ? AND unit_lo IS NOT NULL ORDER BY unit_lo",
   ).all(sessionId, maxSourceId) as Array<{ lo: number; hi: number; lb: number }>;

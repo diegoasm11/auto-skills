@@ -67,9 +67,23 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
   const queries = asked === "" ? named : [...named, asked];
-  const source = JSON.stringify(handle);
-  const list = queries.length === 0 ? '""' : queries.map((q) => JSON.stringify(q)).join(",");
-  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + list + "], source:" + source + "})" + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+}
+function searchCall(queries: readonly string[], handle: string, prefix: string): string {
+  return "Call " + prefix + "ctx_search({queries:[" + (queries.length === 0 ? [""] : queries).map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "})";
+}
+// D-1661-OMP-STATUS-1 (#1661): the handle line in shorter and shorter forms, for a preview that needs bytes for a state line:
+// first with no "in order" note (the ctx_search description names queries:[""] itself, D-1372-ORDERED-READ-1), then the
+// prompt words alone, then the ordered read alone, last with no byte count.
+export function SHORT_HANDLE_LINES(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string[] {
+  const words = asked === "" ? [] : [asked];
+  const all = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? words : [intent, ...words];
+  return [...[all, words, []].map((q) => "Cut, " + bytes + " B. " + searchCall(q, handle, prefix)), "Cut. " + searchCall([], handle, prefix)];
+}
+// D-1661-OMP-STATUS-1: the state lines of a replaced omp bash output. Plain words, as the ctx_batch exit lines (D-1604-BATCH-EXITS-1).
+export const OUTPUT_INCOMPLETE_LINE = "output incomplete";
+export function JOB_RUNNING_LINE(jobId: string): string {
+  return "running: job " + jobId;
 }
 // D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
 // passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
@@ -196,6 +210,10 @@ export const SPOOL_DRAIN_MS = 1000;
 export const SPOOL_PIECE_BYTES = INDEX_WRITE_CHUNK / 8;
 // D-1536-SPOOL-PIECES-1: meta key + spool file name: a large spooled output's source id and how much of it landed.
 export const SPOOL_DONE_META_PREFIX = "spool_done:";
+// D-1623-HOOK-NO-CKPT-1 (#1623): a hook process that is the store's last connection checkpoints the WAL when it closes at
+// exit, inside the host's hook limit. Over this many bytes of -wal file it exits without that close, and the next open (a
+// server, ADR-0002 Q6) replays the WAL; a checkpoint of this much took about 0.1 s on the loaded #1623 repro machine.
+export const HOOK_EXIT_WAL_MAX_BYTES = 64 * 1024 * 1024;
 export const DB_WAL_SUFFIX = "-wal"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: WAL sibling of context.db
 export const DB_SHM_SUFFIX = "-shm"; // impl/02 §6.1 step 4, DEVIATIONS D-M1-T5-1: shared-memory sibling of context.db
 export const DB_TMP_SUFFIX = ".tmp"; // DEVIATIONS D-M2-CI-3: private build name of a new context.db before linkSync publishes it
@@ -242,6 +260,7 @@ export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <
 export const OWNER_PID_EXT = ".pid"; // impl/02 §7, DEVIATIONS D-M1-T6-1: owner file extension
 export const GIT_DIR_NAME = ".git"; // DEVIATIONS D-M1-T3-3: containmentRoot of a non-bare repo
 export const GIT_WORKTREE_LINE_PREFIX = "worktree "; // DEVIATIONS D-M2-R7-1: `git worktree list --porcelain` path line
+export const GIT_BARE_LINE = "bare"; // git worktree list --porcelain: the entry above is a bare repo, not a worktree (D-SEC-CONTAIN-1)
 export const GITDIR_FILE_PREFIX = "gitdir: "; // D-M3-F-4: a .git file (linked worktree, submodule) names its git dir
 export const GIT_COMMONDIR_FILE = "commondir"; // D-M3-F-4: <gitdir>/commondir of a linked worktree
 export const GIT_HEAD_FILE = "HEAD"; // D-M3-F-4: a git dir has a HEAD file
@@ -256,6 +275,10 @@ export const PATHEXT_DEFAULT = ".COM;.EXE;.BAT;.CMD"; // impl/03 §2 step 3: Win
 // and the time one `<alias> --version` run gets (the Store installer stub answers in about 200 ms, a working alias in about 100 ms).
 export const WIN_APP_ALIAS_DIR = "windowsapps";
 export const APP_ALIAS_PROBE_TIMEOUT_MS = 5000;
+// #1634 D-1634-NPM-TIMEOUT-1: the time upgrade gives each npm step, as the gh steps carry 10 s and 60 s. A global install
+// that has not finished in ten minutes is stuck; `npm root -g` reads one config value.
+export const NPM_INSTALL_TIMEOUT_MS = 600_000;
+export const NPM_ROOT_TIMEOUT_MS = 60_000;
 export const FETCH_MAX_HOPS = 5; // impl/03 §6 step 5: redirect hops; one more is FETCH_FAILED
 export const SOURCE_LABEL_MAX_CHARS = 80; // impl/04 §2.3 step 15, §4 step 7: label = "<tool>:" + first line of the code, at most 80 chars
 // D-1337-EXIT-SETTLE-1: appended to a ctx_execute reply when the command exited but a background process still held its output pipes.
@@ -531,6 +554,10 @@ export const UNITS_ANCESTOR_FACTOR = 8; // D-UNITS-BOUND-1: ancestor copies per 
 export const RECALL_QUERY_MAX_TERMS = 64;
 export const RECALL_UNIT_CANDIDATES = 64; // r3-ledger: line units read per recall query (one ranked FTS query)
 export const RECALL_RANK_MARGIN_MS = 1500; // D-1504-RECALL-ROOM-1: the unit ranking stops this long before HOOK_TIMEOUT_MS, counted from the hook run's start (D-1536-HOOK-RUN-1)
+// D-1623-RANK-START-1 (#1623): a unit ranking starts only this long after the hook run's start. Its first step (bm25's
+// document counts of the query terms over the whole line_units table) runs inside SQLite, where the deadline clock cannot
+// stop it; a ranking that starts this late leaves it a margin before the deadline (RECALL_RANK_MARGIN_MS) to run in.
+export const RECALL_RANK_START_MS = HOOK_TIMEOUT_MS - 2 * RECALL_RANK_MARGIN_MS;
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
@@ -540,6 +567,7 @@ export const RESUME_HINT = "This session may have run before. Call {prefix}ctx_r
 export const SUBAGENT_SOURCE_PREFIX = "subagent:"; // §4.6 step 5 source label: + canonical name + ":" + turn
 export const RUN_WRAPPER_FILE = "run.mjs"; // §4.5 step 3 case B, D-M3-arch-3: next to hook.mjs
 export const RUN_WRAPPER_NODE = "node"; // case B wrapper command head
+export const RUN_WRAPPER_MIN_ARGS = 2; // D-SEC-SHELL-1 (M5): <dir>/run.mjs and the base64url command, the least a wrapper call carries
 // ADR-0016 case B deny reason (drafts.md deny-subagent-run, D-M3-F-7): the subagent has Bash and no ctx tools,
 // so the reason names only the run.mjs line the encoder puts above it, never a ctx_* tool.
 export const SUBAGENT_RUN_DENY = "context-mode: This command sends its body into the conversation.\nRun the command on the line above with Bash instead. It runs the same command in the same folder, indexes the full output and prints only the part that matches your intent, with the same exit code.";
@@ -706,7 +734,15 @@ export const RELEASE_TAG_PATTERN = "v*"; // release tags: v1.0.169, v2.0.0-next.
 export const RELEASE_TAG_REF_PREFIX = "refs/tags/v"; // ls-remote ref of a release tag; the rest is the version
 export const D1_GIT_CHECK_FIX = `git ls-remote --tags --refs ${RELEASE_REPO_URL} "${RELEASE_TAG_PATTERN}"`; // UNKNOWN: check by hand
 export const D1_NPM_CHECK_FIX = "npm view context-mode dist-tags"; // UNKNOWN with git missing: check by hand
-export const D1_REGISTRY_URL = "https://registry.npmjs.org/-/package/context-mode/dist-tags"; // {"latest":..,"next":..}
+// #1645 D-1645-NPM-REGISTRY-1: D1 asks the registry npm installs from: npm_config_registry, then `registry=` in the user
+// .npmrc, then in the global npmrc (<prefix>/etc/npmrc); registry.npmjs.org when none sets one.
+export const NPM_DEFAULT_REGISTRY = "https://registry.npmjs.org/";
+export const D1_DIST_TAGS_PATH = "-/package/context-mode/dist-tags"; // {"latest":..,"next":..}, under the registry URL
+export const D1_REGISTRY_URL = NPM_DEFAULT_REGISTRY + D1_DIST_TAGS_PATH;
+export const NPMRC_FILE = ".npmrc";
+export const NPM_GLOBAL_RC: readonly string[] = Object.freeze(["etc", "npmrc"]); // under the npm prefix
+export const D1_NPM_CAUSE_HEAD = "npm registry"; // every npm cause starts with it; a configured registry adds its host after it
+export function D1_SOURCE_NPM_AT(host: string): string { return `npm (${host})`; }
 export const D1_PRERELEASE_SEP = "-"; // 2.0.0-next.26: the text after "-" up to "." is the dist-tag
 export const D1_DEFAULT_TAG = "latest"; // a version with no prerelease part
 export const GIT_LS_REMOTE = "ls-remote"; // git ls-remote --tags --refs <RELEASE_REPO_URL> v*
@@ -1087,10 +1123,45 @@ export const SETTINGS_FILE = "settings.json"; // claude-code, gemini, qwen; pi u
 export const CLAUDE_USER_CONFIG_FILE = ".claude.json"; // $HOME/.claude.json
 export const HOOKS_JSON_FILE = "hooks.json"; // codex, zcode cli/
 export const CLAUDE_CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR"; // D-WF-CC-CONFIG-1: Claude Code user dir override (default ~/.claude)
+// D-SEC-RULE-FILES-1 (H1): Claude Code managed settings, per OS (code.claude.com/docs/en/settings "Settings files"): the
+// file, then every *.json of the drop-in dir in name order, read before every other settings file. Host facts, not tunables.
+export const MANAGED_SETTINGS_DIRS: Readonly<Record<"darwin" | "win32" | "linux", string>> = Object.freeze({
+  darwin: "/Library/Application Support/ClaudeCode", win32: "C:\\Program Files\\ClaudeCode", linux: "/etc/claude-code",
+});
+export const MANAGED_SETTINGS_FILE = "managed-settings.json";
+export const MANAGED_SETTINGS_DROPIN_DIR = "managed-settings.d";
+// D-SEC-READ-MATCH-1: the most link hops a Read rule check follows (the Linux ELOOP bound; a real chain never gets near it).
+// D-SEC-TOOL-RULES-1 (M1): the hook asked the user about one own-tool call that hits an ask rule; the tool runs that call
+// (by the host's call id) once. A grant the tool never took (the user said no) is dropped after ASK_GRANT_TTL_MS.
+export const ASK_GRANTS_DIR = "ask-grants"; // <projectDir>/ask-grants/<sha256 of the call id>
+export const ASK_GRANT_TTL_MS = 600_000;
+export const USER_ASK_REFUSED_SUFFIX = ": it runs only after your host asks you about this call. Run it again from a session where the context-mode hook runs, or remove the rule.";
+export const MAX_PARSED_RULES = 256; // user-deny parsePattern cache; cleared when full
+export const MAX_LINK_HOPS = 40;
+// D-SEC-SHELL-1 (M2): bash's $'...' escapes (bash(1) QUOTING): hex digits per escape letter, octal digits, \cX mask.
+export const ANSI_HEX_DIGITS: Readonly<Record<string, number>> = Object.freeze({ x: 2, u: 4, U: 8 });
+export const ANSI_OCTAL_DIGITS = 3;
+export const ANSI_CTRL_MASK = 0x1f;
+export const BYTE_MASK = 0xff;
+export const HEX_RADIX = 16;
+export const OCTAL_RADIX = 8;
+export const MAX_CODE_POINT = 0x10ffff;
+export const MANAGED_SETTINGS_DIR_ENV = "CM_MANAGED_SETTINGS_DIR"; // test seam: one more managed dir, read after the OS one; it can only add rules
 export const SETUP_BACKUP_DIR_NAME = "backups"; // <data root>/backups/<run id>/manifest.json: one setup run (setup/engine.ts Run)
 export const SETUP_MANIFEST_FILE = "manifest.json"; // #1327 D-1327-CODEX-ENV-1: the doctor reads which Codex config.toml setup wrote
 export const CODEX_HOME_ENV = "CODEX_HOME"; // D-N6-CODEX-HOME-2: Codex reads config.toml and hooks.json from here (default ~/.codex)
 export const COPILOT_HOME_ENV = "COPILOT_HOME"; // D-WIN-COPILOT-HOME-1: Copilot CLI replaces ~/.copilot as a whole with it (hooks/, skills/)
+// #1664 #1665 D-1664-COPILOT-MARKET-D3-1: Copilot CLI 1.0.129 copies a Marketplace plugin to <copilot dir>/installed-plugins/
+// <marketplace>/<plugin> (a direct install: <marketplace> = _direct) and records it in <copilot dir>/config.json (JSONC).
+export const COPILOT_STATE_FILE = "config.json";
+export const COPILOT_INSTALLED_KEY = "installedPlugins"; // [{ name, marketplace, cache_path, enabled }]
+export const COPILOT_INSTALLED_DIR = "installed-plugins";
+export const COPILOT_DIRECT_DIR = "_direct";
+export const COPILOT_PLUGIN_SUBDIR = "plugin"; // <plugin>/.github/plugin/{plugin,hooks}.json (D-1646-COPILOT-MARKET-1)
+export const COPILOT_PLUGIN_MANIFEST = "plugin.json";
+// Copilot's own verbs (1.0.129 --help): refresh the catalog, then update the plugin; npm + setup adds a second, standalone install.
+export const COPILOT_MARKET_UPDATE = `copilot plugin marketplace update ${PLUGIN_MARKETPLACE_NAME} && copilot plugin update ${SERVER_KEY}@${PLUGIN_MARKETPLACE_NAME}`;
+export const COPILOT_SESSION_CWD_ENV = "COPILOT_SESSION_CWD"; // D-1646-COPILOT-SESSION-CWD-1: the session folder Copilot CLI (1.0.129) gives a plugin server it starts in the plugin dir
 export const GEMINI_CLI_HOME_ENV = "GEMINI_CLI_HOME"; // D-R38-GEMINI-HOME-1: gemini-cli homedir() reads it before os.homedir(); <it>/.gemini holds settings.json and extensions/
 export const KIRO_HOME_ENV = "KIRO_HOME"; // D-WIN-KIRO-HOME-1: Kiro CLI V3 global dir override (hooks/, settings/mcp.json, skills/, agents/); default ~/.kiro
 export const OPENCODE_CONFIG_DIR_ENV = "OPENCODE_CONFIG_DIR"; // D-WIN-OPENCODE-DIR-1: OpenCode custom config dir (opencode.json, skills/)
@@ -1226,6 +1297,14 @@ export const CODEX_OMIT_DEFERRED: readonly string[] = Object.freeze(["deferred"]
 // auto|prompt|approve) lets our own read-only ctx tools run, the same key the plugin mcp.json sets.
 export const CODEX_APPROVAL_MODE_FIELD = "default_tools_approval_mode";
 export const CODEX_APPROVAL_APPROVE = "approve";
+// #1655 D-1655-REMOVE-KEPT-1: the host's own command that unregisters our MCP entry, named when --remove keeps that entry
+// (codex-rs cli/src/mcp_cmd.rs run_remove: `codex mcp remove <NAME>` drops [mcp_servers.<NAME>] with its tables).
+export const HOST_MCP_REMOVE: Readonly<Partial<Record<AgentId, readonly string[]>>> = Object.freeze({
+  codex: Object.freeze(["codex", "mcp", "remove", SERVER_KEY]),
+});
+export function REMOVE_KEPT_LINE(key: string, file: string, remove: string | undefined): string {
+  return `Kept ${key} in ${file}: changed after setup, so it stays as it is.` + (remove === undefined ? " Edit the file to remove it." : ` To remove it: ${remove}`);
+}
 export const OWN_MCP_ENTRY: Readonly<Partial<Record<AgentId, OwnMcpEntry>>> = Object.freeze({
   codex: { file: [".codex", "config.toml"], key: ["mcp_servers", SERVER_KEY], fields: { [CODEX_OMIT_TOOLS_FROM_FIELD]: CODEX_OMIT_DEFERRED, [CODEX_APPROVAL_MODE_FIELD]: CODEX_APPROVAL_APPROVE } },
   vscode: { file: [VSCODE_MCP_FILE], key: ["servers", SERVER_KEY] },
